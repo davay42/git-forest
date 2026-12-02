@@ -27,7 +27,7 @@ These facts are not conventions — they are enforced. The [Role Contract] {=gf:
 
 > Ensures every declared Role has a complete, logical contract without being overly rigid. {comment}
 
-First rule is called **Trigger Rule** {=#trigger .sh:PropertyShape label} and it requires at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value for the [trigger] {+gf:hasTrigger ?sh:path} path - what makes the role activate. If no trigger is provided, we say *Role must have at least one trigger* {sh:message}.
+First rule is called **Trigger Rule** {=#trigger .sh:PropertyShape label} and it requires at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value as its [trigger] {+gf:hasTrigger ?sh:path} path - what makes the role activate. If no trigger is provided, we say *Role must have at least one trigger* {sh:message}.
 
 **Path Rule** {=#path .sh:PropertyShape label} requires exactly [1] {sh:minCount sh:maxCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value for the [path] {+gf:hasPath ?sh:path} — where the role lives in the forest, a single unambiguous location. If the path is missing or doubled, we say *Role must have a path* {sh:message}. 
 
@@ -415,27 +415,50 @@ Every conversation needs a subject. The ring of knowing turns here: [identity pr
 
 ---
 
-## Configuration
+## Configuration {=gf:config .prov:Entity label}
 
-The kernel reads configuration from environment variables:
+> Every tunable the kernel reads from its environment, declared as a node in the forest's own graph — environment variables are knowledge, not trivia. {comment}
 
-| Variable | Default | Purpose |
-|----------|---------|---------|
-| `PORT` | `3000` | HTTP server port |
-| `GIT_SECRET` | *(none)* | Git identity: enables `/git` push-to-deploy AND autonomic breathing — unset = dormant anonymous workspace |
-| `TRUST_PROXY` | `0` | Trust X-Forwarded-For header |
-| `GIT_BACKUP_URL` | *(none)* | Remote Git URL for periodic backup pushes |
-| `RELOAD_TOKEN` | *(random)* | Token for internal reload API calls |
-| `AUTH_SECRET` | *(random)* | HMAC key for device identity cookie |
-| `AUTH_COOKIE_NAME` | `forest_session` | Cookie name |
-| `FOREST_BREATH_MS` | `5000` | Git breathing interval |
-| `FOREST_SLEEP_AFTER_MS` | `300000` | Quiet period before sleep |
-| `FOREST_DEEP_SLEEP_AFTER_MS` | `3600000` | Quiet period before deep sleep |
-| `FOREST_COMPONENT_BOOT_TIMEOUT_MS` | `15000` | Max wait for component socket |
-| `FOREST_RATE_LIMIT_MAX` | `5` | Max failed auth per IP per window |
-| `FOREST_RATE_LIMIT_WINDOW_MS` | `60000` | Rate limit window |
-| `FOREST_PROXY_MAX_SOCKETS` | `128` | Max concurrent proxy connections |
-| `FOREST_SHUTDOWN_TIMEOUT_MS` | `5000` | Graceful shutdown timeout |
+The [kernel] {=gf:kernel} does not guess its own settings — it reads them from the environment, and every knob it honors is declared below: its [HTTP port] {+gf:config/PORT ?gf:configuredBy}, [Git secret] {+gf:config/GIT_SECRET ?gf:configuredBy} that decides whether the forest has a name, [backup remote] {+gf:config/GIT_BACKUP_URL ?gf:configuredBy}, [auth secret] {+gf:config/AUTH_SECRET ?gf:configuredBy}, [cookie name] {+gf:config/AUTH_COOKIE_NAME ?gf:configuredBy}, [proxy trust] {+gf:config/TRUST_PROXY ?gf:configuredBy}, [reload token] {+gf:config/RELOAD_TOKEN ?gf:configuredBy}, [breath interval] {+gf:config/FOREST_BREATH_MS ?gf:configuredBy}, [sleep threshold] {+gf:config/FOREST_SLEEP_AFTER_MS ?gf:configuredBy}, [deep sleep threshold] {+gf:config/FOREST_DEEP_SLEEP_AFTER_MS ?gf:configuredBy}, [component boot timeout] {+gf:config/FOREST_COMPONENT_BOOT_TIMEOUT_MS ?gf:configuredBy}, [shutdown timeout] {+gf:config/FOREST_SHUTDOWN_TIMEOUT_MS ?gf:configuredBy}, [rate limit ceiling] {+gf:config/FOREST_RATE_LIMIT_MAX ?gf:configuredBy}, [rate limit window] {+gf:config/FOREST_RATE_LIMIT_WINDOW_MS ?gf:configuredBy} and [proxy socket pool] {+gf:config/FOREST_PROXY_MAX_SOCKETS ?gf:configuredBy}.
+
+Each is a [Config Variable] {=gf:ConfigVar .Class label} carrying a **purpose** {+gf:purpose .rdf:Property ?domain} and a **default value** {=gf:defaultValue .rdf:Property ?domain} — declared once here, evaluated by shape, projected as data. Each variable is a [Config Variable] {=gf:ConfigVar .Class label} carrying a **purpose** {+gf:purpose .rdf:Property ?domain} and a **default value** {=gf:defaultValue .rdf:Property ?domain} — declared once here, evaluated by shape, projected as data.
+
+### Endpoint & Git
+
+**PORT** {=gf:config/PORT .gf:ConfigVar label} — `HTTP server port` {gf:purpose}, default `3000` {gf:defaultValue ^^xsd:integer}.
+**GIT_BACKUP_URL** {=gf:config/GIT_BACKUP_URL .gf:ConfigVar label} — `remote Git URL for periodic backup pushes` {gf:purpose}, default `none` {gf:defaultValue}.
+
+### Identity & Access
+
+**GIT_SECRET** {=gf:config/GIT_SECRET .gf:ConfigVar label} — `Git identity: enables /git push-to-deploy AND autonomic breathing — unset = dormant anonymous workspace` {gf:purpose}, default `none` {gf:defaultValue}.
+**AUTH_SECRET** {=gf:config/AUTH_SECRET .gf:ConfigVar label} — `HMAC key for device identity cookie` {gf:purpose}, default `random` {gf:defaultValue}.
+**AUTH_COOKIE_NAME** {=gf:config/AUTH_COOKIE_NAME .gf:ConfigVar label} — `session cookie name` {gf:purpose}, default `forest_session` {gf:defaultValue}.
+**TRUST_PROXY** {=gf:config/TRUST_PROXY .gf:ConfigVar label} — `trust X-Forwarded-For header` {gf:purpose}, default `0` {gf:defaultValue ^^xsd:integer}.
+**RELOAD_TOKEN** {=gf:config/RELOAD_TOKEN .gf:ConfigVar label} — `token for internal reload API calls` {gf:purpose}, default `random` {gf:defaultValue}.
+
+### Rhythm & Lifecycle
+
+**FOREST_BREATH_MS** {=gf:config/FOREST_BREATH_MS .gf:ConfigVar label} — `Git breathing interval in milliseconds` {gf:purpose}, default `5000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_SLEEP_AFTER_MS** {=gf:config/FOREST_SLEEP_AFTER_MS .gf:ConfigVar label} — `quiet period before sleep consolidation` {gf:purpose}, default `300000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_DEEP_SLEEP_AFTER_MS** {=gf:config/FOREST_DEEP_SLEEP_AFTER_MS .gf:ConfigVar label} — `quiet period before deep sleep` {gf:purpose}, default `3600000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_COMPONENT_BOOT_TIMEOUT_MS** {=gf:config/FOREST_COMPONENT_BOOT_TIMEOUT_MS .gf:ConfigVar label} — `max wait for a component socket before giving up` {gf:purpose}, default `15000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_SHUTDOWN_TIMEOUT_MS** {=gf:config/FOREST_SHUTDOWN_TIMEOUT_MS .gf:ConfigVar label} — `graceful shutdown drain timeout` {gf:purpose}, default `5000` {gf:defaultValue ^^xsd:integer}.
+
+### Limits
+
+**FOREST_RATE_LIMIT_MAX** {=gf:config/FOREST_RATE_LIMIT_MAX .gf:ConfigVar label} — `max failed auth attempts per IP per window` {gf:purpose}, default `5` {gf:defaultValue ^^xsd:integer}.
+**FOREST_RATE_LIMIT_WINDOW_MS** {=gf:config/FOREST_RATE_LIMIT_WINDOW_MS .gf:ConfigVar label} — `rate limit window in milliseconds` {gf:purpose}, default `60000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_PROXY_MAX_SOCKETS** {=gf:config/FOREST_PROXY_MAX_SOCKETS .gf:ConfigVar label} — `max concurrent proxy connections to components` {gf:purpose}, default `128` {gf:defaultValue ^^xsd:integer}.
+
+### Config Catalog Shape {=gf:ConfigCatalogShape .sh:NodeShape label}
+
+> Every declared Config Variable must carry both its purpose and its default — a knob without a documented default is a trap, not a feature. {comment}
+
+Every [Config Variable] {+gf:ConfigVar ?sh:targetClass} must have a **purpose** {+#cfgP ?sh:property sh:name label} and a **default value** {+#cfgD ?sh:property sh:name label}.
+
+**Purpose Rule** {=#cfgP .sh:PropertyShape label} requires at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value on the [purpose] {+gf:purpose ?sh:path} — why this knob exists. If purpose is absent, we say *Config Variable must have a purpose* {sh:message}.
+
+**Default Rule** {=#cfgD .sh:PropertyShape label} requires at least [1] {sh:minCount ^^xsd:integer} value on the [defaultValue] {+gf:defaultValue ?sh:path} — what the forest assumes when the environment says nothing. If default is absent, we say *Config Variable must have a default value* {sh:message}.
 
 ---
 
