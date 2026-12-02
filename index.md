@@ -11,7 +11,7 @@ Every forest is unique. What makes them forests is a shared kernel — a single 
 
 ## Author & Purpose
 
-Made by **davay42** {+d: .prov:Person ?prov:actedOnBehalfOf label} as a personal project exploring sovereign, self-describing software. The kernel exists to make software **ownable, understandable, and evolvable** — the kind of system a single person can run, read, and grow without permission from anyone.
+Made by **davay42** {+d: .prov:Person ?prov:actedOnBehalfOf label} as a personal project exploring sovereign, self-describing software. The kernel exists to make software **ownable, understandable, and evolvable** — the kind of system a single person can read, run, and grow without permission from anyone.
 
 > To provide a minimal, extensible runtime that enables the creation of self-describing knowledge ecosystems. The kernel is not an application — it is a substrate on which applications grow as composed agents. {gf:purpose}
 
@@ -21,31 +21,53 @@ The kernel is the foundational agent for the forest of any kind of digital [orga
 
 ## Role {=prov:Role .Class label}
 
-A component role has a [trigger] {+gf:hasTrigger .rdf:Property ?domain}, [path] {+gf:hasPath .rdf:Property ?domain}, expects [input] {+gf:expectsInput .rdf:Property ?domain}, generates [output] {+gf:generatesOutput .rdf:Property ?domain}, requires [prerequisite] {+gf:requiresPrerequisite .rdf:Property ?domain} and has a short text description of the [implementation plan] {=prov:hadPlan .rdf:Property ?domain} as an instance of a [Plan] {=prov:Plan ?range} with a condensed text instructions as the [value] {+prov:value .rdf:Property ?domain}.
+A role is the kernel's unit of promised work — a contract, not a callback. Every role declares five facts and one plan: a [trigger] {+gf:hasTrigger .rdf:Property ?domain} that calls it into being, a [path] {+gf:hasPath .rdf:Property ?domain} where it lives, the [input] {+gf:expectsInput .rdf:Property ?domain} it reads, the [output] {+gf:generatesOutput .rdf:Property ?domain} it produces, a [prerequisite] {+gf:requiresPrerequisite .rdf:Property ?domain} that must already hold, and an [implementation plan] {=prov:hadPlan .rdf:Property ?domain} — a [Plan] {=prov:Plan ?range} carrying its condensed instructions as a [value] {+prov:value .rdf:Property ?domain}.
 
-### Role Validation Shape {=gf:RoleContractShape .sh:NodeShape label}
+These facts are not conventions — they are enforced. The [Role Contract] {=gf:RoleContractShape .sh:NodeShape label} makes the contract executable: every [Role] {+prov:Role ?sh:targetClass} must carry a [trigger] {+#trigger ?sh:property sh:name label}, a [path] {+#path ?sh:property sh:name label}, some [inputs] {+#inputs ?sh:property sh:name label}, some [outputs] {+#outputs ?sh:property sh:name label}, some [prerequisites] {+#prerequisites ?sh:property sh:name label} and a single [plan] {+#plan ?sh:property sh:name label} — and each obligation is a rule with teeth:
 
 > Ensures every declared Role has a complete, logical contract without being overly rigid. {comment}
 
-All [Roles] {+prov:Role ?sh:targetClass} should have [trigger] {+#trigger ?sh:property sh:name label}, a [path] {+#path ?sh:property sh:name label}, some [inputs] {+#inputs ?sh:property sh:name label}, some [outputs] {+#outputs ?sh:property sh:name label}, some [prerequisites] {+#prerequisites ?sh:property sh:name label} and a single [plan] {+#plan ?sh:property sh:name label}.
+First rule is called **Trigger Rule** {=#trigger .sh:PropertyShape label} and it requires at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value for the [trigger] {+gf:hasTrigger ?sh:path} path - what makes the role activate. If no trigger is provided, we say *Role must have at least one trigger* {sh:message}.
 
-**Role must have at least one trigger** {=#trigger .sh:PropertyShape sh:message} requires [trigger] {+gf:hasTrigger ?sh:path} to have at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value. 
+**Path Rule** {=#path .sh:PropertyShape label} requires exactly [1] {sh:minCount sh:maxCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value for the [path] {+gf:hasPath ?sh:path} — where the role lives in the forest, a single unambiguous location. If the path is missing or doubled, we say *Role must have a path* {sh:message}. 
 
-**Role must have a path** {=#path .sh:PropertyShape sh:message} requires [path] {+gf:hasPath ?sh:path} to have exactly [1] {sh:minCount sh:maxCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value. 
+**Input Rule** {=#inputs .sh:PropertyShape label} requires at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} values for the [input] {+gf:expectsInput ?sh:path} — what the role reads before it can act. A role that expects nothing is a role that can't be fed. If inputs are absent, we say *Role must describe its inputs* {sh:message}. 
 
-**Role must describe its inputs** {=#inputs .sh:PropertyShape sh:message} requires [input] {+gf:expectsInput ?sh:path} to have at least [1] {sh:minCount ^^xsd:integer}  [string] {+xsd:string ?sh:datatype} values. 
+**Output Rule** {=#outputs .sh:PropertyShape label} requires at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value for the [output] {+gf:generatesOutput ?sh:path} — what the role produces for the forest to consume. If outputs are absent, we say *Role must describe its outputs* {sh:message}. 
 
-**Role must describe its outputs** {=#outputs .sh:PropertyShape sh:message} requires [output] {+gf:generatesOutput ?sh:path} to have at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value. 
+**Prerequisite Rule** {=#prerequisites .sh:PropertyShape label} requires at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} values for the [prerequisite] {+gf:requiresPrerequisite ?sh:path} — what must already be true before the role may fire. If prerequisites are absent, we say *Role must describe its prerequisites* {sh:message}. 
 
-**Role must describe its prerequisites** {=#prerequisites .sh:PropertyShape sh:message} requires [prerequisite] {+gf:requiresPrerequisite ?sh:path} to have at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} values. 
-
-**Role must have exactly one implementation plan** {=#plan .sh:PropertyShape sh:message} requires [hadPlan] {+prov:hadPlan ?sh:path} to have exactly [1] {sh:minCount sh:maxCount ^^xsd:integer} instance of a [Plan] {+prov:Plan ?sh:class}.
+**Plan Rule** {=#plan .sh:PropertyShape label} requires exactly [1] {sh:minCount sh:maxCount ^^xsd:integer} instance of a [Plan] {+prov:Plan ?sh:class} on the [hadPlan] {+prov:hadPlan ?sh:path} path — one role, one plan, no ambiguity about how the work is carried out. If the plan is missing or doubled, we say *Role must have exactly one implementation plan* {sh:message}.
 
 ### Plan Shape {=gf:PlanShape .sh:NodeShape label}
 
 > Ensures every declared Plan has a complete, logical contract without being overly rigid. {comment}
 
-Targets all [Plans] {+prov:Plan ?sh:targetClass} to ensure they have a **value** {=#value .sh:PropertyShape ?sh:property sh:name label}. Rule *Plan must have a single prov:value* {sh:message} requires [value] {+prov:value ?sh:path} to have exactly [1] {sh:minCount sh:maxCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value. 
+The same discipline binds plans: every [Plan] {+prov:Plan ?sh:targetClass} must have a **value** {=#value .sh:PropertyShape ?sh:property sh:name label}. **Value Rule** {=#value .sh:PropertyShape label} requires exactly [1] {sh:minCount sh:maxCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value on the [value] {+prov:value ?sh:path} path — a plan without its condensed instructions is a promise without content. If the value is missing or doubled, we say *Plan must have a single prov:value* {sh:message}. 
+
+### Followed By Role {=gf:followedByRole .rdf:Property label}
+> The successor link in an agent's role ring — the next role follows the current one, and each act's ring closes back on itself. {comment}
+
+### Preceded By Role Path {=gf:invFollowedByRole label}
+> Inverse view of followedByRole — SHACL paths resolve outgoing quads only, so this named path is the sole way a shape can count a role's predecessors. {comment}
+[followedByRole] {+gf:followedByRole ?sh:inversePath}
+
+### Role Chain Shape {=gf:RoleChainShape .sh:NodeShape label}
+> Every Role sits on a closed ring: exactly one successor and exactly one predecessor, both always Roles. Finite out-degree-1 graphs are unions of rings — this contract makes each role's ring membership a shape violation, not a script finding. {comment}
+Beyond the five facts, every [Role] {+prov:Role ?sh:targetClass} must also sit on a ring — it declares its [Followed By Role] {+gf:RoleFollowedBy ?sh:property} successor and, through the inverse path, its [Preceded By Role] {+gf:RolePrecededBy ?sh:property} predecessor:
+
+**Role Followed By** {=gf:RoleFollowedBy .sh:PropertyShape label}
+> The role's one successor in the ring — exactly one, always a Role. {comment}
+[followedByRole] {+gf:followedByRole ?sh:path} exactly `1` {sh:minCount sh:maxCount ^^xsd:integer} [role] {+prov:Role ?sh:class} [iri] {+sh:IRI ?sh:nodeKind} projected as [followedByRole] {sh:name} *A role must lead somewhere — exactly one successor — {$focusNode}* {sh:message}.
+
+**Role Preceded By** {=gf:RolePrecededBy .sh:PropertyShape label}
+> The role's one predecessor in the ring — exactly one, always a Role. {comment}
+[invFollowedByRole] {+gf:invFollowedByRole ?sh:path} exactly `1` {sh:minCount sh:maxCount ^^xsd:integer} [role] {+prov:Role ?sh:class} [iri] {+sh:IRI ?sh:nodeKind} projected as [precededByRole] {sh:name} *A role must be reached — exactly one predecessor — {$focusNode}* {sh:message}.
+
+### Followed By Role Subject Shape {=gf:FollowedByRoleSubjectShape .sh:NodeShape label}
+> Only Roles may speak in the ring — anything emitting followedByRole must itself be a Role, so no outsider can pad a role's predecessor count. {comment}
+[followedByRole subjects] {+gf:followedByRole ?sh:targetSubjectsOf}
+[role] {+prov:Role ?sh:class}
 
 ---
 
@@ -53,7 +75,7 @@ Targets all [Plans] {+prov:Plan ?sh:targetClass} to ensure they have a **value**
 
 > Before the kernel can do anything, visitors must reach it.
 
-The [kernel] {=gf:kernel} speaks four protocols and decides, for every incoming byte, where it goes. By default it serves [static files] {+gf:kernel/serveStatic ?prov:hadRole} from public/ directory and works as [git backend] {+gf:kernel/gitBackend ?prov:hadRole} so it can instantly be used for [component routing] {+gf:kernel/routeToComponent ?prov:hadRole}, [websocket] {+gf:kernel/wsUpgrade ?prov:hadRole}.
+The [kernel] {=gf:kernel} speaks four protocols and decides, for every incoming byte, where it goes. By default it serves [static files] {+gf:kernel/serveStatic ?prov:hadRole} from public/ directory and works as [git backend] {+gf:kernel/gitBackend ?prov:hadRole} so it can instantly be used for [component routing] {+gf:kernel/routeToComponent ?prov:hadRole}, [websocket] {+gf:kernel/wsUpgrade ?prov:hadRole}. The ring of arrival turns here: [serving static files] {=gf:kernel/serveStatic} is the [kernel's] {+gf:kernel !prov:hadRole} first duty, by [git backend] {=gf:kernel/gitBackend ?gf:followedByRole} as [origin keeper] {+gf:kernel !prov:hadRole}, by [component routing] {=gf:kernel/routeToComponent ?gf:followedByRole} as [usher] {+gf:kernel !prov:hadRole}, by [websocket upgrade] {=gf:kernel/wsUpgrade ?gf:followedByRole} as [long-conn keeper] {+gf:kernel !prov:hadRole}, and back to [serving static files] {=gf:kernel/serveStatic ?gf:followedByRole}.
 
 ### Serve Static Content Role {=gf:kernel/serveStatic .prov:Role label}
 > Serves files from the `public/` directory as the forest's ground cover. {comment}
@@ -141,7 +163,7 @@ The [kernel] {=gf:kernel} speaks four protocols and decides, for every incoming 
 
 ## Act II: Knowing Who and What
 
-Every conversation needs a subject. [Kernel] {=gf:kernel} maintains three forms of identity: the device (what arrived via [identity processing] {+gf:kernel/processIdentity ?prov:hadRole}), the user (who owns it, managed by [watching the device map] {+gf:kernel/watchDeviceMap ?prov:hadRole} which maintains the [device-user mapping] {+gf:kernel/deviceMap .prov:Entity label}), and the history (what happened, committed via [Git breathing] {+gf:kernel/breatheGit ?prov:hadRole}).
+Every conversation needs a subject. The ring of knowing turns here: [identity processing] {=gf:kernel/processIdentity} is the [kernel's] {+gf:kernel !prov:hadRole} greeting, by [watching the device map] {=gf:kernel/watchDeviceMap ?gf:followedByRole} as [cartographer] {+gf:kernel !prov:hadRole}, by [Git breathing] {=gf:kernel/breatheGit ?gf:followedByRole} as [chronicler] {+gf:kernel !prov:hadRole}, by [kernel introspection] {=gf:kernel/introspect ?gf:followedByRole} as [mirror] {+gf:kernel !prov:hadRole}, and back to [identity processing] {=gf:kernel/processIdentity ?gf:followedByRole}.
 
 ### Process Identity Role {=gf:kernel/processIdentity .prov:Role label}
 > Issues and validates device identity cookies using HMAC-SHA256 signatures. {comment}
@@ -229,7 +251,7 @@ Every conversation needs a subject. [Kernel] {=gf:kernel} maintains three forms 
 
 ## Act III: Growing the Forest
 
-[kernel] {=gf:kernel} grows its canopy not by deployment but by discovery. When new code is pushed, [the reload] {+gf:kernel/reload ?prov:hadRole} scans the forest root for directories containing an index.js, and for each one [swaps in a component] {+gf:kernel/swapComponent ?prov:hadRole} — spawning an isolated Node.js process, handing it a fresh Unix socket, and waiting. Readiness is not announced; it is sensed with exponential backoff until the process answers, then the kernel swaps it into the routing table in a single atomic gesture, so no visitor ever meets a half-grown tree. When a tree dies mid-flight, the same [swapComponent] {+gf:kernel/swapComponent ?prov:hadRole} notices and restarts it after a breath. On every push, [ensureGitHook] {+gf:kernel/ensureGitHook ?prov:hadRole} has already prepared two hooks: post-receive, which distinguishes a kernel change from a component change on push, and post-commit, which makes every local commit a targeted local deploy — while commits the kernel makes itself are marked GIT_FOREST_AUTONOMIC and never deploy. Growth and pruning happen without downtime — the canopy changes while birds are still mid-flight.
+[kernel] {=gf:kernel} grows its canopy not by deployment but by discovery. The ring of growth turns here: [the reload] {=gf:kernel/reload} is the [kernel's] {+gf:kernel !prov:hadRole} scout, by [component swap] {=gf:kernel/swapComponent ?gf:followedByRole} as [arborist] {+gf:kernel !prov:hadRole}, by [Git hook ensure] {=gf:kernel/ensureGitHook ?gf:followedByRole} as [groundskeeper] {+gf:kernel !prov:hadRole}, by [Git state healing] {=gf:kernel/healGitState ?gf:followedByRole} as [physician] {+gf:kernel !prov:hadRole}, and back to [the reload] {=gf:kernel/reload ?gf:followedByRole}.
 
 ### Swap Component Role {=gf:kernel/swapComponent .prov:Role label}
 > Spawns a new component process, waits for readiness, then hot-swaps the router. {comment}
@@ -322,7 +344,7 @@ Every conversation needs a subject. [Kernel] {=gf:kernel} maintains three forms 
 
 ## Act IV: Breathing and Resting
 
-[Kernel] {=gf:kernel} also lives on a rhythm no visitor ever triggers — but only when it has a name. With `GIT_SECRET` set, every five seconds it [breathes] {+gf:kernel/breatheGit ?prov:hadRole}: it wakes, looks at the filesystem, and if the working tree is dirty it inhales all changes with git add -A, reads the staged paths, and exhales a single semantic commit — deploy user · catalog knowledge · user alice payments — deriving the message from file structure alone, without any component ever telling it what happened. When five minutes pass without a breath, it [sleeps] {+gf:kernel/introspect ?prov:hadRole}, consolidating orphaned changes and running git gc; after an hour it descends into deep sleep via the same role, pruning the reflog and repacking objects like a body doing cellular maintenance. On boot it [heals itself] {+gf:kernel/healGitState ?prov:hadRole} — committing tracked-file modifications so push-to-deploy still works after an unclean shutdown, while deliberately leaving untracked soil alone. If a backup remote is configured, [new commits are pushed] {+gf:kernel/syncBackup ?prov:hadRole} every five minutes, so the forest's memory exists in more than one place. Monitoring systems can [check health] {+gf:kernel/health ?prov:hadRole} with a simple ping or [query status] {+gf:kernel/status ?prov:hadRole} for detailed metrics about breath state, component uptime, and commit counts. And when the process is asked to die, it [shuts down gracefully] {+gf:kernel/gracefulShutdown ?prov:hadRole}: SIGTERM to every component, drain the HTTP connections, unlink the sockets, exit. The forest does not crash. It exhales. Without `GIT_SECRET` the forest is dormant — an anonymous local workspace where Git stays manual, `/git` stays disabled, and the boot log says so. Being a named, pushable origin is what makes a forest worth remembering; breathing is a consequence of identity, not a dev-mode toggle.
+[Kernel] {=gf:kernel} also lives on a rhythm no visitor ever triggers — but only when it has a name. The ring of vigil turns here: [health check] {=gf:kernel/health} is the [kernel's] {+gf:kernel !prov:hadRole} pulse, by [status report] {=gf:kernel/status ?gf:followedByRole} as [herald] {+gf:kernel !prov:hadRole}, by [backup sync] {=gf:kernel/syncBackup ?gf:followedByRole} as [archivist] {+gf:kernel !prov:hadRole}, by [graceful shutdown] {=gf:kernel/gracefulShutdown ?gf:followedByRole} as [farewell] {+gf:kernel !prov:hadRole}, and back to [health check] {=gf:kernel/health ?gf:followedByRole}. Without `GIT_SECRET` the forest is dormant — an anonymous local workspace where Git stays manual, `/git` stays disabled, and the boot log says so. Being a named, pushable origin is what makes a forest worth remembering; breathing is a consequence of identity, not a dev-mode toggle.
 
 ### Check Health Role {=gf:kernel/health .prov:Role label}
 > Returns a simple health check response for monitoring systems. {comment}
