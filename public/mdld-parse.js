@@ -41,17 +41,17 @@ var Literal = class extends Term {
 		this.value = "";
 		this.language = "";
 		this.datatype = null;
-		const dtMatch = id.match(/^"([^"\\]*(?:\\.[^"\\]*)*)"(\^\^([^"]+))?(@([^-]+)(--(.+))?)?$/);
+		const dtMatch = id.match(/^"([^"\\]*(?:\\.[^"\\]*)*)"(\^\^([^"]+))?(@([a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*)(--(.+))?)?$/);
 		if (dtMatch) {
 			this.value = dtMatch[1].replace(/\\"/g, "\"").replace(/\\\\/g, "\\");
 			if (dtMatch[5]) {
 				this.language = dtMatch[5];
-				this.datatype = new NamedNode(RDF_LANG_STRING);
-			} else if (dtMatch[3]) this.datatype = new NamedNode(dtMatch[3]);
-			else this.datatype = new NamedNode(XSD_STRING);
+				this.datatype = DataFactory.namedNode(RDF_LANG_STRING);
+			} else if (dtMatch[3]) this.datatype = DataFactory.namedNode(dtMatch[3]);
+			else this.datatype = DataFactory.namedNode(XSD_STRING);
 		} else {
 			this.value = id.replace(/^"|"$/g, "");
-			this.datatype = new NamedNode(XSD_STRING);
+			this.datatype = DataFactory.namedNode(XSD_STRING);
 		}
 	}
 	equals(other) {
@@ -117,15 +117,30 @@ var Quad = class extends Term {
 		};
 	}
 };
+var termCaches = {
+	NamedNode: /* @__PURE__ */ new Map(),
+	Literal: /* @__PURE__ */ new Map(),
+	BlankNode: /* @__PURE__ */ new Map(),
+	Variable: /* @__PURE__ */ new Map()
+};
+var intern = (cache, key, make) => {
+	let t = cache.get(key);
+	if (t === void 0) {
+		t = make();
+		cache.set(key, t);
+	}
+	return t;
+};
+var internLiteral = (id) => intern(termCaches.Literal, id, () => new Literal(id));
 var DataFactory = {
-	namedNode: (iri) => new NamedNode(iri),
-	blankNode: (name) => new BlankNode(name),
+	namedNode: (iri) => intern(termCaches.NamedNode, iri, () => new NamedNode(iri)),
+	blankNode: (name) => name === void 0 ? new BlankNode() : intern(termCaches.BlankNode, name, () => new BlankNode(name)),
 	literal: (value, languageOrDataType) => {
 		const escapedValue = String(value).replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
-		if (typeof languageOrDataType === "string") return new Literal(`"${escapedValue}"@${languageOrDataType.toLowerCase()}`);
+		if (typeof languageOrDataType === "string") return internLiteral(`"${escapedValue}"@${languageOrDataType.toLowerCase()}`);
 		if (languageOrDataType !== void 0 && !("termType" in languageOrDataType)) {
 			const direction = languageOrDataType.direction ? `--${languageOrDataType.direction.toLowerCase()}` : "";
-			return new Literal(`"${escapedValue}"@${languageOrDataType.language.toLowerCase()}${direction}`);
+			return internLiteral(`"${escapedValue}"@${languageOrDataType.language.toLowerCase()}${direction}`);
 		}
 		let datatype = languageOrDataType ? languageOrDataType.value : "";
 		if (datatype === "") {
@@ -138,9 +153,9 @@ var DataFactory = {
 				}
 			}
 		}
-		return datatype === "" || datatype === "http://www.w3.org/2001/XMLSchema#string" ? new Literal(`"${escapedValue}"`) : new Literal(`"${escapedValue}"^^${datatype}`);
+		return datatype === "" || datatype === "http://www.w3.org/2001/XMLSchema#string" ? internLiteral(`"${escapedValue}"`) : internLiteral(`"${escapedValue}"^^${datatype}`);
 	},
-	variable: (name) => new Variable(name),
+	variable: (name) => intern(termCaches.Variable, name, () => new Variable(name)),
 	defaultGraph: () => DEFAULTGRAPH,
 	quad: (subject, predicate, object, graph) => new Quad(subject, predicate, object, graph),
 	triple: (subject, predicate, object, graph) => new Quad(subject, predicate, object, graph),
@@ -197,9 +212,12 @@ function ctxSignature(ctx) {
 	}
 	return sig;
 }
+/** ctx flag: IRI identifiers are NFC-normalized at term construction unless set to false. */
+var IRI_NFC = Symbol("mdld:iri-nfc");
 function expandIRI(term, ctx) {
 	if (term == null) return null;
-	const cacheKey = `${term}|${ctxSignature(ctx)}`;
+	const nfc = ctx?.[IRI_NFC] !== false;
+	const cacheKey = `${term}|${ctxSignature(ctx)}|${nfc}`;
 	if (iriCache$1.has(cacheKey)) return iriCache$1.get(cacheKey);
 	const t = (typeof term === "string" ? term : typeof term === "object" && typeof term.value === "string" ? term.value : String(term)).trim();
 	let result;
@@ -209,6 +227,7 @@ function expandIRI(term, ctx) {
 		if (prefix && !ctx[prefix] && prefix !== "@vocab") console.warn(`Undefined prefix "${prefix}" in IRI "${t}" - treating as literal`);
 		result = ctx[prefix] ? ctx[prefix] + ref : t;
 	} else result = (ctx["@vocab"] || "") + t;
+	if (nfc) result = result.normalize("NFC");
 	iriCache$1.set(cacheKey, result);
 	return result;
 }
@@ -1134,12 +1153,12 @@ function createLeanOriginEntry(block, subject, predicate, meta = null) {
 		value: block.text || ""
 	};
 }
-function resolveFragment(fragment, currentSubject, dataFactory) {
+function resolveFragment(fragment, currentSubject, dataFactory, ctx) {
 	if (!currentSubject) return null;
 	const subjectValue = currentSubject.value;
 	const hashIndex = subjectValue.indexOf("#");
-	const baseIRI = hashIndex > -1 ? subjectValue.slice(0, hashIndex) : subjectValue;
-	return dataFactory.namedNode(baseIRI + "#" + fragment);
+	const iri = (hashIndex > -1 ? subjectValue.slice(0, hashIndex) : subjectValue) + "#" + fragment;
+	return dataFactory.namedNode(ctx?.[IRI_NFC] === false ? iri : iri.normalize("NFC"));
 }
 function resolveSubject(sem, state) {
 	if (!sem.subject) return null;
@@ -1147,15 +1166,15 @@ function resolveSubject(sem, state) {
 		state.currentSubject = null;
 		return null;
 	}
-	if (sem.subject.startsWith("=#")) return resolveFragment(sem.subject.substring(2), state.currentSubject, state.df);
+	if (sem.subject.startsWith("=#")) return resolveFragment(sem.subject.substring(2), state.currentSubject, state.df, state.ctx);
 	return state.df.namedNode(expandIRI(sem.subject, state.ctx));
 }
 function resolveObject(sem, state) {
 	if (!sem.object) return null;
-	if (sem.object.startsWith("#")) return resolveFragment(sem.object.substring(1), state.currentSubject, state.df);
+	if (sem.object.startsWith("#")) return resolveFragment(sem.object.substring(1), state.currentSubject, state.df, state.ctx);
 	return state.df.namedNode(expandIRI(sem.object, state.ctx));
 }
-function escapeHtml$1(text) {
+function escapeHtml(text) {
 	if (!text) return "";
 	return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;");
 }
@@ -1332,15 +1351,18 @@ function parse(firstArg, secondArg = {}) {
 	const options = isNamedParams ? {
 		context: firstArg.context,
 		dataFactory: firstArg.dataFactory,
-		graph: firstArg.graph
+		graph: firstArg.graph,
+		normalize: firstArg.normalize
 	} : secondArg;
+	const ctx = {
+		...DEFAULT_CONTEXT,
+		...options.context || {}
+	};
+	ctx[IRI_NFC] = options.normalize !== false;
 	const state = {
-		ctx: {
-			...DEFAULT_CONTEXT,
-			...options.context || {}
-		},
+		ctx,
 		df: options.dataFactory || DataFactory,
-		graph: options.graph ? DataFactory.namedNode(options.graph) : DataFactory.defaultGraph(),
+		graph: options.graph ? DataFactory.namedNode(ctx[IRI_NFC] ? options.graph.normalize("NFC") : options.graph) : DataFactory.defaultGraph(),
 		quads: [],
 		quadBuffer: /* @__PURE__ */ new Map(),
 		removeSet: /* @__PURE__ */ new Set(),
@@ -1571,8 +1593,7 @@ function scanTokens(text) {
 	function handleHeading(line, lineStart, pos) {
 		const result = detectHeading(line);
 		const attrs = result.attrs;
-		const afterHashes = result.depth;
-		const rangeInfo = calcRangeInfo(line, attrs, lineStart, afterHashes, result.content.length);
+		const rangeInfo = calcRangeInfo(line, attrs, lineStart, result.depth, result.content.length);
 		tokens.push(createToken("heading", [lineStart, pos - 1], result.content, attrs, rangeInfo.attrsRange, rangeInfo.valueRange, { depth: result.depth }));
 		const cleanHeading = `${"#".repeat(result.depth)} ${result.content}`;
 		mdLines.push(cleanHeading);
@@ -2621,10 +2642,10 @@ function escapeTextPreserveHtml(s) {
 			INLINE_HTML_RE.lastIndex = m.index + 1;
 			continue;
 		}
-		out += applyHardBreaks(escapeHtml$1(decodeInlineText(s.slice(last, m.index)))) + m[0];
+		out += applyHardBreaks(escapeHtml(decodeInlineText(s.slice(last, m.index)))) + m[0];
 		last = m.index + m[0].length;
 	}
-	return out + applyHardBreaks(escapeHtml$1(decodeInlineText(s.slice(last))));
+	return out + applyHardBreaks(escapeHtml(decodeInlineText(s.slice(last))));
 }
 /**
 * MD-LD UI Renderer
@@ -2644,12 +2665,12 @@ function render(src, options = {}) {
 	function getAttrs(rawAnnotation, parsedSem, isLink = false, fallbackHref = null) {
 		const attrs = [];
 		const classes = [];
-		if (rawAnnotation) attrs.push(`data-annotation="${escapeHtml$1("{" + rawAnnotation + "}")}"`);
+		if (rawAnnotation) attrs.push(`data-annotation="${escapeHtml("{" + rawAnnotation + "}")}"`);
 		let iri = null;
 		if (parsedSem?.subject && parsedSem.subject !== "RESET") iri = safeExpand(parsedSem.subject);
 		else if (parsedSem?.object) iri = safeExpand(parsedSem.object);
-		if (iri) attrs.push(`data-iri="${escapeHtml$1(iri)}"`);
-		if (isLink && fallbackHref) attrs.push(`href="${escapeHtml$1(fallbackHref)}"`);
+		if (iri) attrs.push(`data-iri="${escapeHtml(iri)}"`);
+		if (isLink && fallbackHref) attrs.push(`href="${escapeHtml(fallbackHref)}"`);
 		if (parsedSem?.types?.some((t) => !t.remove)) classes.push("typed");
 		if (parsedSem?.predicates?.some((p) => p.remove) || parsedSem?.types?.some((t) => t.remove)) classes.push("retracted");
 		if (classes.length > 0) attrs.unshift(`class="${classes.join(" ")}"`);
@@ -2677,10 +2698,10 @@ function render(src, options = {}) {
 			const raw = c.attrs || "";
 			const isLink = c.type === "link";
 			const fallbackHref = c.url || null;
-			const titleAttr = c.title ? ` title="${escapeHtml$1(c.title)}"` : "";
+			const titleAttr = c.title ? ` title="${escapeHtml(c.title)}"` : "";
 			if (c.type === "image") {
-				const alt = escapeHtml$1(c.text);
-				const src = escapeHtml$1(c.url);
+				const alt = escapeHtml(c.text);
+				const src = escapeHtml(c.url);
 				const attrString = mergeClasses("mdld-image", getAttrs(raw, sem, false, null));
 				out += `<img src="${src}" alt="${alt}" ${attrString}${titleAttr} />`;
 			} else {
@@ -2701,7 +2722,7 @@ function render(src, options = {}) {
 				}
 				const customAttrs = getAttrs(raw, sem, isLink, fallbackHref);
 				const attrString = mergeClasses(baseClass, isLink && fallbackHref && isExternalHref(fallbackHref) ? customAttrs + " target=\"_blank\" rel=\"noopener noreferrer\"" : customAttrs);
-				const inner = c.type === "code" ? escapeHtml$1(c.text) : renderInline(c.text);
+				const inner = c.type === "code" ? escapeHtml(c.text) : renderInline(c.text);
 				out += `<${tag} ${attrString}${titleAttr}>${inner}</${tag}>`;
 			}
 			lastPos = c.range[1];
@@ -2723,7 +2744,7 @@ function render(src, options = {}) {
 				const carrierText = codeBlock.content.join("\n");
 				const customAttrs = getAttrs(codeBlock.attrs, sem);
 				const attrString = mergeClasses(`mdld-codeblock language-${codeBlock.lang || "text"}`, customAttrs);
-				out.push(`<pre><code ${attrString}>${escapeHtml$1(carrierText)}</code></pre>`);
+				out.push(`<pre><code ${attrString}>${escapeHtml(carrierText)}</code></pre>`);
 				codeBlock = null;
 			} else codeBlock.content.push(line);
 			i++;
@@ -2776,7 +2797,7 @@ function render(src, options = {}) {
 		const prefix = detectPrefix(line);
 		if (prefix) {
 			const resolvedIri = context[prefix.prefix];
-			out.push(`<div class="mdld-prefix" data-prefix="${prefix.prefix}" data-raw="${escapeHtml$1(prefix.iri)}" data-iri="${escapeHtml$1(resolvedIri)}" style="display:none"></div>`);
+			out.push(`<div class="mdld-prefix" data-prefix="${prefix.prefix}" data-raw="${escapeHtml(prefix.iri)}" data-iri="${escapeHtml(resolvedIri)}" style="display:none"></div>`);
 			i++;
 			continue;
 		}
@@ -2913,7 +2934,7 @@ function render(src, options = {}) {
 				i++;
 			}
 			while (codeLines.length > 0 && codeLines[codeLines.length - 1] === "") codeLines.pop();
-			out.push(`<pre><code class="mdld-codeblock language-text">${escapeHtml$1(codeLines.join("\n"))}</code></pre>`);
+			out.push(`<pre><code class="mdld-codeblock language-text">${escapeHtml(codeLines.join("\n"))}</code></pre>`);
 			continue;
 		}
 		let paraLines = [line];
@@ -3198,36 +3219,34 @@ function unescapeHtml(s) {
 * - Orange semantic markers vs default markdown spans
 * - Annotation, value carrier, and heading highlighting
 */
-function escapeHtml(s) {
-	return String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\"", "&quot;").replaceAll("'", "&#39;");
-}
 var TOKEN_COLORS = {
-	text: "#6b7280",
-	marker: "#f97316",
-	retraction: "#dc2626",
-	value: "#eab308",
-	annotation: "#4b5563"
+	text: "currentColor",
+	marker: "var(--mdld-hl-marker, #f97316)",
+	retraction: "var(--mdld-hl-retraction, #dc2626)",
+	value: "var(--mdld-hl-value, #eab308)",
+	annotation: "var(--mdld-hl-annotation, #4b5563)"
 };
-var MARKDOWN_FORMATS = [
+var tint = (color, pct) => `color-mix(in srgb, ${color} ${pct}%, transparent)`;
+var MARKDOWN_DELIMITERS = [
 	{
 		delimiter: "**",
-		tag: "strong"
+		style: "bold"
 	},
 	{
 		delimiter: "__",
-		tag: "strong"
+		style: "bold"
 	},
 	{
 		delimiter: "*",
-		tag: "em"
+		style: "italic"
 	},
 	{
 		delimiter: "_",
-		tag: "em"
+		style: "italic"
 	},
 	{
 		delimiter: "`",
-		tag: "code"
+		style: "code"
 	}
 ];
 var ANNOTATION_MARKERS = [
@@ -3264,25 +3283,6 @@ function isLineStartOrAfterSpace(code, i) {
 	const prevChar = i > 0 ? code[i - 1] : "\n";
 	return prevChar === "\n" || prevChar === "\r" || prevChar === " " || prevChar === "	";
 }
-function renderMarkerSpan(code, i, char) {
-	if (!isLineStartOrAfterSpace(code, i) || code[i + 1] !== " ") return null;
-	return `<span style="${hasFollowingAnnotation(code, i + 2) ? `color: ${TOKEN_COLORS.marker}; opacity: 0.85` : ""}">${escapeHtml(char)}</span>`;
-}
-function processMarkdownFormattingAtPosition(code, startPos) {
-	for (const { delimiter, tag } of MARKDOWN_FORMATS) {
-		if (!code.startsWith(delimiter, startPos)) continue;
-		const contentStart = startPos + delimiter.length;
-		const endPos = code.indexOf(delimiter, contentStart);
-		if (endPos === -1) continue;
-		const content = code.slice(contentStart, endPos);
-		const color = hasFollowingAnnotation(code, endPos + delimiter.length) ? ` style="color: ${TOKEN_COLORS.marker}"` : "";
-		return {
-			html: `<span${color}>${delimiter}</span>${tag === "code" ? `<code style="background-color:#7773">${escapeHtml(content)}</code>` : `<${tag}>${escapeHtml(content)}</${tag}>`}<span${color}>${delimiter}</span>`,
-			nextIndex: endPos + delimiter.length
-		};
-	}
-	return null;
-}
 var colorCache = /* @__PURE__ */ new Map();
 function hashIRI(iri) {
 	let hash = 0;
@@ -3296,7 +3296,7 @@ function hashIRI(iri) {
 function getIRIColor(iri) {
 	if (colorCache.has(iri)) return colorCache.get(iri);
 	const hash = hashIRI(iri);
-	const color = `hsl(${hash % 360}, ${15 + hash % 10}%, ${45 + hash % 10}%)`;
+	const color = `hsl(${hash % 24 * 15}, ${15 + hash % 3 * 5}%, calc(${45 + hash % 3 * 5}% + var(--mdld-hl-lift, 0%)))`;
 	colorCache.set(iri, color);
 	return color;
 }
@@ -3319,110 +3319,243 @@ function extractPrefixes(code) {
 	for (const [key, iri] of Object.entries(DEFAULT_CONTEXT)) if (key !== "@vocab") prefixes.set(key, iri);
 	return prefixes;
 }
-function renderTerm(part, isRetracted, prefixes) {
-	const baseColor = isRetracted ? TOKEN_COLORS.retraction : TOKEN_COLORS.text;
+function nextIndexes(code, char) {
+	const indexes = new Int32Array(code.length);
+	let next = -1;
+	for (let i = code.length - 1; i >= 0; i--) {
+		if (code[i] === char) next = i;
+		indexes[i] = next;
+	}
+	return indexes;
+}
+function tokenizeTerm(part, start, isRetracted, prefixes, tokens) {
+	if (!part) return;
 	const colonIndex = part.indexOf(":");
 	if (colonIndex > 0) {
 		const prefix = part.slice(0, colonIndex);
 		const local = part.slice(colonIndex + 1);
 		if (prefixes.has(prefix)) {
 			const prefixIRI = prefixes.get(prefix);
-			const prefixColor = getIRIColor(prefixIRI);
 			const fullIRI = prefixIRI + local;
-			const localColor = getIRIColor(fullIRI);
-			return `<span data-iri="${fullIRI}"><span style="color: ${prefixColor}">${escapeHtml(prefix)}</span><span style="color: ${TOKEN_COLORS.marker}">:</span><span  style="color: ${localColor}">${escapeHtml(local)}</span></span> `;
+			tokens.push({
+				start,
+				end: start + prefix.length,
+				color: getIRIColor(prefixIRI)
+			});
+			tokens.push({
+				start: start + prefix.length,
+				end: start + prefix.length + 1,
+				color: TOKEN_COLORS.marker
+			});
+			if (local) tokens.push({
+				start: start + prefix.length + 1,
+				end: start + part.length,
+				color: getIRIColor(fullIRI)
+			});
+			return;
 		}
 	}
-	if (part.startsWith("http:") || part.startsWith("https:") || part.startsWith("tag:") || part.startsWith("urn:")) return `<span style="color: ${getIRIColor(part)}">${escapeHtml(part)}</span> `;
-	return `<span style="color: ${baseColor}">${escapeHtml(part)}</span> `;
+	if (part.startsWith("http:") || part.startsWith("https:") || part.startsWith("tag:") || part.startsWith("urn:")) {
+		tokens.push({
+			start,
+			end: start + part.length,
+			color: getIRIColor(part)
+		});
+		return;
+	}
+	tokens.push({
+		start,
+		end: start + part.length,
+		color: isRetracted ? TOKEN_COLORS.retraction : TOKEN_COLORS.text
+	});
 }
-function parseAnnotation(content, prefixes) {
-	const parts = content.trim().split(/\s+/);
-	let result = "";
+function tokenizeAnnotationRange(code, start, end, prefixes, tokens) {
+	const content = code.slice(start, end);
+	const tokenPattern = /\S+/g;
 	let nextTermIsRetracted = false;
-	for (let i = 0; i < parts.length; i++) {
-		const part = parts[i];
-		if (!part) continue;
+	let match;
+	while ((match = tokenPattern.exec(content)) !== null) {
+		const part = match[0];
+		const offset = start + match.index;
 		if (part.startsWith("=") || part.startsWith("+")) {
-			const marker = part[0];
-			const rest = part.slice(1);
-			result += `<span style="color: ${TOKEN_COLORS.marker}">${escapeHtml(marker)}</span>${renderTerm(rest, false, prefixes)}`;
+			tokens.push({
+				start: offset,
+				end: offset + 1,
+				color: TOKEN_COLORS.marker
+			});
+			tokenizeTerm(part.slice(1), offset + 1, false, prefixes, tokens);
 			continue;
 		}
 		if (part === "-") {
 			nextTermIsRetracted = true;
-			result += `<span style="color: ${TOKEN_COLORS.retraction}">${escapeHtml(part)}</span> `;
+			tokens.push({
+				start: offset,
+				end: offset + 1,
+				color: TOKEN_COLORS.retraction
+			});
 			continue;
 		}
 		if (part.startsWith("-") && part.length > 1) {
-			result += `<span style="color: ${TOKEN_COLORS.retraction}">${escapeHtml(part)}</span> `;
+			tokens.push({
+				start: offset,
+				end: offset + part.length,
+				color: TOKEN_COLORS.retraction
+			});
 			continue;
 		}
 		const isRetracted = nextTermIsRetracted;
 		nextTermIsRetracted = false;
 		const markerInfo = ANNOTATION_MARKERS.find((m) => part.startsWith(m.marker));
 		if (markerInfo) {
-			const color = isRetracted ? TOKEN_COLORS.retraction : TOKEN_COLORS.marker;
-			result += `<span style="color: ${color}">${escapeHtml(markerInfo.marker)}</span>${renderTerm(part.slice(markerInfo.length), isRetracted, prefixes)}`;
+			tokens.push({
+				start: offset,
+				end: offset + markerInfo.length,
+				color: isRetracted ? TOKEN_COLORS.retraction : TOKEN_COLORS.marker
+			});
+			tokenizeTerm(part.slice(markerInfo.length), offset + markerInfo.length, isRetracted, prefixes, tokens);
 			continue;
 		}
-		result += renderTerm(part, isRetracted, prefixes);
+		tokenizeTerm(part, offset, isRetracted, prefixes, tokens);
 	}
-	return result.trim();
 }
-function highlight(code) {
+function tokenizeAnnotationBlocks(code, start, end, prefixes, tokens) {
+	let i = start;
+	while (i < end) {
+		if (code[i] === "{") {
+			const close = code.indexOf("}", i + 1);
+			if (close !== -1 && close < end) {
+				tokens.push({
+					start: i,
+					end: i + 1,
+					color: TOKEN_COLORS.annotation
+				});
+				tokenizeAnnotationRange(code, i + 1, close, prefixes, tokens);
+				tokens.push({
+					start: close,
+					end: close + 1,
+					color: TOKEN_COLORS.annotation
+				});
+				i = close + 1;
+				continue;
+			}
+		}
+		i++;
+	}
+}
+function highlightTokens(code) {
+	const tokens = [];
+	if (!code) return tokens;
 	const prefixes = extractPrefixes(code);
-	let result = "";
+	const nextBracket = nextIndexes(code, "]");
+	const nextBrace = nextIndexes(code, "}");
+	const nextAngle = nextIndexes(code, ">");
 	let i = 0;
 	while (i < code.length) {
 		const char = code[i];
 		if (char === "{") {
-			const endIdx = code.indexOf("}", i);
-			if (endIdx === -1) {
-				result += escapeHtml(char);
-				i++;
+			const endIdx = i + 1 < code.length ? nextBrace[i + 1] : -1;
+			if (endIdx !== -1) {
+				tokens.push({
+					start: i,
+					end: i + 1,
+					color: TOKEN_COLORS.annotation
+				});
+				tokenizeAnnotationRange(code, i + 1, endIdx, prefixes, tokens);
+				tokens.push({
+					start: endIdx,
+					end: endIdx + 1,
+					color: TOKEN_COLORS.annotation
+				});
+				i = endIdx + 1;
 				continue;
 			}
-			const parsed = parseAnnotation(code.slice(i + 1, endIdx), prefixes);
-			result += `<span class="mdld-annotation"><span style="color: ${TOKEN_COLORS.annotation}; opacity: 0.75">{</span>`;
-			result += parsed;
-			result += `<span style="color: ${TOKEN_COLORS.annotation}; opacity: 0.75">}</span></span>`;
-			i = endIdx + 1;
-			continue;
 		}
 		if (char === "[") {
-			const endBracket = code.indexOf("]", i);
-			if (endBracket === -1) {
-				result += escapeHtml(char);
-				i++;
+			const endBracket = i + 1 < code.length ? nextBracket[i + 1] : -1;
+			if (endBracket !== -1) {
+				const prefixName = code.slice(i + 1, endBracket);
+				let j = endBracket + 1;
+				while (j < code.length && /\s/.test(code[j])) j++;
+				if (j < code.length && code[j] === "<") {
+					const iriEnd = j + 1 < code.length ? nextAngle[j + 1] : -1;
+					if (iriEnd !== -1) {
+						const iriContent = code.slice(j + 1, iriEnd);
+						const prefixColor = prefixes.has(prefixName) ? getIRIColor(prefixes.get(prefixName)) : TOKEN_COLORS.text;
+						tokens.push({
+							start: i,
+							end: i + 1,
+							color: TOKEN_COLORS.annotation
+						});
+						if (prefixName) tokens.push({
+							start: i + 1,
+							end: endBracket,
+							color: prefixColor
+						});
+						tokens.push({
+							start: endBracket,
+							end: endBracket + 1,
+							color: TOKEN_COLORS.annotation
+						});
+						if (iriContent) tokens.push({
+							start: j + 1,
+							end: iriEnd,
+							color: TOKEN_COLORS.text
+						});
+						i = iriEnd + 1;
+						continue;
+					}
+				}
+				const bracketColor = hasFollowingAnnotation(code, endBracket + 1) ? TOKEN_COLORS.marker : TOKEN_COLORS.value;
+				const background = tint(bracketColor, 8);
+				tokens.push({
+					start: i,
+					end: i + 1,
+					color: bracketColor
+				});
+				if (endBracket > i + 1) tokens.push({
+					start: i + 1,
+					end: endBracket,
+					background
+				});
+				tokens.push({
+					start: endBracket,
+					end: endBracket + 1,
+					color: bracketColor
+				});
+				i = endBracket + 1;
 				continue;
 			}
-			const prefixName = code.slice(i + 1, endBracket);
-			let j = endBracket + 1;
-			while (j < code.length && /\s/.test(code[j])) j++;
-			if (j < code.length && code[j] === "<") {
-				const iriEnd = code.indexOf(">", j);
-				if (iriEnd !== -1) {
-					const iriContent = code.slice(j + 1, iriEnd);
-					const prefixColor = prefixes.has(prefixName) ? getIRIColor(prefixes.get(prefixName)) : TOKEN_COLORS.text;
-					result += `<span style="color: ${TOKEN_COLORS.annotation}; opacity: 0.75">[</span><span style="color: ${prefixColor}">${escapeHtml(prefixName)}</span><span style="color: ${TOKEN_COLORS.annotation}; opacity: 0.75">]</span> <span style="color: ${TOKEN_COLORS.text}; opacity: 0.6">&lt;${escapeHtml(iriContent)}&gt;</span>`;
-					i = iriEnd + 1;
-					continue;
-				}
-			}
-			const content = code.slice(i + 1, endBracket);
-			const bracketColor = hasFollowingAnnotation(code, endBracket + 1) ? TOKEN_COLORS.marker : TOKEN_COLORS.value;
-			const escapedContent = escapeHtml(content);
-			result += `<span style="color: ${bracketColor}; opacity: 0.85">[</span><span style="background-color: ${bracketColor}15">${escapedContent}</span><span style="color: ${bracketColor}; opacity: 0.85">]</span>`;
-			i = endBracket + 1;
-			continue;
 		}
 		if (char === "*" || char === "_" || char === "`") {
-			const processed = processMarkdownFormattingAtPosition(code, i);
-			if (processed) {
-				result += processed.html;
-				i = processed.nextIndex;
-				continue;
+			const format = MARKDOWN_DELIMITERS.find((f) => code.startsWith(f.delimiter, i));
+			if (format) {
+				const contentStart = i + format.delimiter.length;
+				const endPos = code.indexOf(format.delimiter, contentStart);
+				if (endPos !== -1) {
+					const hasAnnotation = hasFollowingAnnotation(code, endPos + format.delimiter.length);
+					const emphasis = format.style === "bold" ? { bold: true } : format.style === "italic" ? { italic: true } : { background: tint("currentColor", 18) };
+					if (hasAnnotation) {
+						tokens.push({
+							start: i,
+							end: i + format.delimiter.length,
+							color: TOKEN_COLORS.marker,
+							...emphasis
+						});
+						tokens.push({
+							start: endPos,
+							end: endPos + format.delimiter.length,
+							color: TOKEN_COLORS.marker,
+							...emphasis
+						});
+					}
+					if (endPos > contentStart) tokens.push({
+						start: contentStart,
+						end: endPos,
+						...emphasis
+					});
+					i = endPos + format.delimiter.length;
+					continue;
+				}
 			}
 		}
 		if (char === "#") {
@@ -3435,52 +3568,201 @@ function highlight(code) {
 			if (hashCount <= 6 && (j >= code.length || code[j] === " " || code[j] === "	")) {
 				const lineEnd = code.indexOf("\n", j);
 				const endIdx = lineEnd === -1 ? code.length : lineEnd;
-				const headerText = code.slice(j, endIdx).trim();
-				let processedHeaderText = "";
-				let lastIndex = 0;
-				let annotationStart = headerText.indexOf("{");
-				while (annotationStart !== -1) {
-					const annotationEnd = headerText.indexOf("}", annotationStart);
-					if (annotationEnd === -1) break;
-					const beforeText = headerText.slice(lastIndex, annotationStart);
-					processedHeaderText += escapeHtml(beforeText);
-					const parsedAnnotation = parseAnnotation(headerText.slice(annotationStart + 1, annotationEnd), prefixes);
-					processedHeaderText += `<span class="mdld-annotation"><span style="color: ${TOKEN_COLORS.annotation}; opacity: 0.75">{</span>` + parsedAnnotation + `<span style="color: ${TOKEN_COLORS.annotation}; opacity: 0.75">}</span></span>`;
-					lastIndex = annotationEnd + 1;
-					annotationStart = headerText.indexOf("{", lastIndex);
-				}
-				processedHeaderText += escapeHtml(headerText.slice(lastIndex));
-				const hasAnnotation = headerText.includes("{") && headerText.includes("}");
-				const headingTag = `h${hashCount}`;
-				const headingStyle = `margin: 0; font-weight: 600;`;
-				const hashes = "#".repeat(hashCount);
-				const hashColor = hasAnnotation ? `color: ${TOKEN_COLORS.marker}; opacity: 0.8` : "";
-				result += `<${headingTag} style="${headingStyle}"><span style="${hashColor}">${hashes}</span> ${processedHeaderText}</${headingTag}>`;
+				const headingText = code.slice(j, endIdx);
+				const hasAnnotation = headingText.includes("{") && headingText.includes("}");
+				tokens.push({
+					start: i,
+					end: endIdx,
+					bold: true,
+					background: tint(TOKEN_COLORS.marker, 8)
+				});
+				if (hasAnnotation) tokens.push({
+					start: i,
+					end: j,
+					color: TOKEN_COLORS.marker,
+					bold: true
+				});
+				tokenizeAnnotationBlocks(code, j, endIdx, prefixes, tokens);
 				i = endIdx;
 				continue;
 			}
 		}
-		if (char === "-" || char === "*" || char === ">") {
-			const markerHtml = renderMarkerSpan(code, i, char);
-			if (markerHtml) {
-				result += markerHtml;
-				i++;
-				continue;
-			}
+		if ((char === "-" || char === "*" || char === ">") && isLineStartOrAfterSpace(code, i) && code[i + 1] === " ") {
+			if (hasFollowingAnnotation(code, i + 2)) tokens.push({
+				start: i,
+				end: i + 1,
+				color: TOKEN_COLORS.marker
+			});
+			i++;
+			continue;
 		}
-		result += escapeHtml(char);
 		i++;
 	}
-	return result;
+	return tokens;
 }
-var EditorBase = typeof HTMLElement !== "undefined" ? HTMLElement : class { };
-var EDITOR_CSS = `:host{display:block;position:relative;height:320px;min-height:120px}
-.wrap{position:absolute;inset:0}
-pre,textarea{position:absolute;inset:0;margin:0;padding:12px;border:0;box-sizing:border-box;overflow:hidden;font:.9em/1.5 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;tab-size:2;white-space:pre-wrap;overflow-wrap:anywhere}
-pre{pointer-events:none}
-textarea{background:transparent;resize:none;outline:none;color:transparent;caret-color:var(--mdld-caret,#eee);overflow:auto}
-pre h1,pre h2,pre h3,pre h4,pre h5,pre h6{display:inline;font-size:inherit;line-height:inherit;margin:0;padding:0;font-weight:inherit}
-::placeholder{color:var(--mdld-placeholder,#666)}`;
+var EditorBase = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
+var EDITOR_CSS = `mdld-editor{display:block;position:relative;height:320px;min-height:120px;box-sizing:border-box;padding:12px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;tab-size:2;color:var(--mdld-text,inherit);caret-color:var(--mdld-caret,currentColor);white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;outline:none;cursor:text;user-select:text;-webkit-user-select:text}
+mdld-editor[data-empty]::before{content:attr(placeholder);color:var(--mdld-placeholder,#666);pointer-events:none;user-select:none}
+mdld-editor:focus[data-empty]::before{content:none}
+mdld-editor[readonly]{cursor:default}
+/* Highlight theme vars — light values are the TOKEN_COLORS fallbacks; these
+   selectors retune them. Inherited into ::highlight() ranges, so they work for
+   mdld-editor and highlightElement() targets alike. Set data-mdld-theme on the
+   editor or any ancestor for per-surface themes (e.g. a permanently dark page). */
+.dark,[data-mdld-theme="dark"]{--mdld-hl-marker:#fb923c;--mdld-hl-retraction:#f87171;--mdld-hl-value:#facc15;--mdld-hl-annotation:#9ca3af;--mdld-hl-lift:18%}
+[data-mdld-theme="light"]{--mdld-hl-marker:#f97316;--mdld-hl-retraction:#dc2626;--mdld-hl-value:#eab308;--mdld-hl-annotation:#4b5563;--mdld-hl-lift:0%}`;
+var editorStyleElement = null;
+var installedHighlightRules = /* @__PURE__ */ new Set();
+function installEditorStyle() {
+	if (editorStyleElement || typeof document === "undefined") return;
+	editorStyleElement = document.createElement("style");
+	editorStyleElement.setAttribute("data-mdld-editor", "");
+	editorStyleElement.textContent = EDITOR_CSS;
+	document.head.appendChild(editorStyleElement);
+}
+function ensureHighlightRule(name, token) {
+	if (!editorStyleElement?.sheet || installedHighlightRules.has(name)) return;
+	const declarations = [];
+	if (token.color) declarations.push(`color:${token.color}`);
+	if (token.background) declarations.push(`background-color:${token.background}`);
+	if (token.bold) declarations.push("text-shadow:0.4px 0 0 currentColor,-0.4px 0 0 currentColor");
+	if (token.italic) declarations.push("text-decoration:underline;text-underline-offset:2px");
+	if (!declarations.length) return;
+	try {
+		editorStyleElement.sheet.insertRule(`::highlight(${name}){${declarations.join(";")}}`, editorStyleElement.sheet.cssRules.length);
+		installedHighlightRules.add(name);
+	} catch {}
+}
+function collectTextSpans(root) {
+	const spans = [];
+	let offset = 0;
+	const visit = (node) => {
+		if (node.nodeType === 3) {
+			const length = (node.nodeValue || "").length;
+			if (length) {
+				spans.push({
+					node,
+					start: offset,
+					end: offset + length
+				});
+				offset += length;
+			}
+			return;
+		}
+		for (const child of node.childNodes) visit(child);
+	};
+	visit(root);
+	return spans;
+}
+function locateSpan(spans, pos) {
+	if (!spans.length) return null;
+	if (pos <= 0) return {
+		node: spans[0].node,
+		offset: 0
+	};
+	const last = spans[spans.length - 1];
+	if (pos >= last.end) return {
+		node: last.node,
+		offset: last.node.nodeValue.length
+	};
+	let lo = 0;
+	let hi = spans.length - 1;
+	while (lo < hi) {
+		const mid = lo + hi >> 1;
+		if (spans[mid].end > pos) hi = mid;
+		else lo = mid + 1;
+	}
+	const span = spans[lo];
+	return {
+		node: span.node,
+		offset: pos - span.start
+	};
+}
+function makeRange(from, to) {
+	if (typeof StaticRange !== "undefined") return new StaticRange({
+		startContainer: from.node,
+		startOffset: from.offset,
+		endContainer: to.node,
+		endOffset: to.offset
+	});
+	const range = document.createRange();
+	range.setStart(from.node, from.offset);
+	range.setEnd(to.node, to.offset);
+	return range;
+}
+var highlightRoots = /* @__PURE__ */ new Map();
+var signatureTokens = /* @__PURE__ */ new Map();
+var signatureNames = /* @__PURE__ */ new Map();
+var signatureHighlights = /* @__PURE__ */ new Map();
+var highlightNameSeq = 0;
+var rebuildScheduled = false;
+function tokenKey(token) {
+	return `${token.color ?? ""}|${token.background ?? ""}|${!!token.bold}|${!!token.italic}`;
+}
+function rebuildHighlights() {
+	rebuildScheduled = false;
+	if (typeof CSS === "undefined" || typeof Highlight === "undefined" || !CSS.highlights) return;
+	installEditorStyle();
+	for (const highlight of signatureHighlights.values()) highlight.clear();
+	const rangesByKey = /* @__PURE__ */ new Map();
+	for (const [root, code] of highlightRoots) {
+		if (!root.isConnected) {
+			highlightRoots.delete(root);
+			continue;
+		}
+		const spans = collectTextSpans(root);
+		if (!spans.length) continue;
+		for (const token of highlightTokens(code || "")) {
+			if (token.end <= token.start) continue;
+			const from = locateSpan(spans, token.start);
+			const to = locateSpan(spans, token.end);
+			if (!from || !to) continue;
+			const key = tokenKey(token);
+			if (!signatureTokens.has(key)) signatureTokens.set(key, token);
+			let bucket = rangesByKey.get(key);
+			if (!bucket) rangesByKey.set(key, bucket = []);
+			bucket.push(makeRange(from, to));
+		}
+	}
+	for (const [key, name] of signatureNames) if (!rangesByKey.has(key)) CSS.highlights.delete(name);
+	for (const [key, ranges] of rangesByKey) {
+		let name = signatureNames.get(key);
+		if (!name) {
+			name = `mdld-hl-g${highlightNameSeq++}`;
+			signatureNames.set(key, name);
+			ensureHighlightRule(name, signatureTokens.get(key));
+		}
+		let highlight = signatureHighlights.get(key);
+		if (!highlight) {
+			highlight = new Highlight();
+			signatureHighlights.set(key, highlight);
+		}
+		for (const range of ranges) highlight.add(range);
+		CSS.highlights.set(name, highlight);
+	}
+}
+function scheduleRebuild() {
+	if (rebuildScheduled) return;
+	rebuildScheduled = true;
+	queueMicrotask(rebuildHighlights);
+}
+function paintRoot(root, code) {
+	if (!root || typeof document === "undefined") return;
+	installEditorStyle();
+	highlightRoots.set(root, code ?? "");
+	scheduleRebuild();
+}
+function unpaintRoot(root) {
+	if (highlightRoots.delete(root)) scheduleRebuild();
+}
+function highlightElement(element, code = "") {
+	if (!element || typeof document === "undefined") return;
+	element.textContent = code ?? "";
+	paintRoot(element, element.textContent);
+}
+function clearHighlights(element) {
+	unpaintRoot(element);
+}
 var MdldEditorImpl = class extends EditorBase {
 	static observedAttributes = [
 		"value",
@@ -3490,49 +3772,72 @@ var MdldEditorImpl = class extends EditorBase {
 	];
 	constructor() {
 		super();
-		const root = this.attachShadow({ mode: "open" });
-		root.innerHTML = `<style>${EDITOR_CSS}</style><div class="wrap"><pre aria-hidden="true"></pre><textarea spellcheck="false"></textarea></div>`;
-		this._ta = root.querySelector("textarea");
-		this._pre = root.querySelector("pre");
-		this._ta.addEventListener("input", () => this._paint());
-		this._ta.addEventListener("scroll", () => {
-			this._pre.scrollTop = this._ta.scrollTop;
-			this._pre.scrollLeft = this._ta.scrollLeft;
+		installEditorStyle();
+		this._highlightTimer = 0;
+		this.setAttribute("contenteditable", "plaintext-only");
+		this.setAttribute("spellcheck", "false");
+		if (this.contentEditable !== "plaintext-only") this.setAttribute("contenteditable", "true");
+		this._editableAttr = this.getAttribute("contenteditable");
+		this.addEventListener("input", () => {
+			this._syncEmpty(this.value);
+			this._scheduleHighlights();
 		});
-		this._ta.addEventListener("keydown", (e) => {
-			if (e.key !== "Tab") return;
-			e.preventDefault();
-			this._ta.setRangeText("  ", this._ta.selectionStart, this._ta.selectionEnd, "end");
-			this._paint();
-			this._ta.dispatchEvent(new Event("input", { bubbles: true }));
+		this.addEventListener("keydown", (event) => {
+			if (event.key !== "Tab") return;
+			event.preventDefault();
+			document.execCommand("insertText", false, "  ");
 		});
+		this.addEventListener("paste", (event) => this._handlePaste(event));
+		this._applyReadonly();
+		this._syncEmpty(this.value);
 	}
 	connectedCallback() {
-		this._paint();
+		this._applyHighlights();
+		this._syncEmpty(this.value);
+	}
+	disconnectedCallback() {
+		clearTimeout(this._highlightTimer);
+		this._highlightTimer = 0;
+		unpaintRoot(this);
 	}
 	attributeChangedCallback(name, _, v) {
-		if (!this._ta) return;
 		if (name === "value") this.value = v ?? "";
-		else if (name === "placeholder") this._ta.placeholder = v ?? "";
-		else if (name === "readonly") this._ta.readOnly = this.hasAttribute("readonly");
+		else if (name === "readonly") this._applyReadonly();
 		else if (name === "height") this.style.height = /^\d+$/.test(v) ? v + "px" : v || "";
 	}
+	_applyReadonly() {
+		if (this.hasAttribute("readonly")) this.setAttribute("contenteditable", "false");
+		else this.setAttribute("contenteditable", this._editableAttr || "plaintext-only");
+	}
+	_handlePaste(event) {
+		event.preventDefault();
+		const text = ((event.clipboardData || window.clipboardData)?.getData("text/plain") || "").replace(/\r\n?/g, "\n");
+		if (text) document.execCommand("insertText", false, text);
+	}
+	_syncEmpty(code = this.value) {
+		this.toggleAttribute("data-empty", code === "");
+	}
+	_scheduleHighlights() {
+		clearTimeout(this._highlightTimer);
+		this._highlightTimer = setTimeout(() => {
+			this._highlightTimer = 0;
+			this._applyHighlights();
+		}, 30);
+	}
+	_applyHighlights() {
+		paintRoot(this, this.textContent || "");
+	}
 	get value() {
-		return this._ta?.value ?? "";
+		return this.textContent ?? "";
 	}
 	set value(v) {
-		if (this._ta) {
-			this._ta.value = v ?? "";
-			this._paint();
-		}
+		const code = v ?? "";
+		this.textContent = code;
+		this._applyHighlights();
+		this._syncEmpty(code);
 	}
 	focus() {
-		this._ta?.focus();
-	}
-	_paint() {
-		this._pre.innerHTML = highlight(this._ta.value);
-		this._pre.scrollTop = this._ta.scrollTop;
-		this._pre.scrollLeft = this._ta.scrollLeft;
+		super.focus();
 	}
 };
 var IS_EDITOR_BROWSER = typeof customElements !== "undefined" && typeof document !== "undefined";
@@ -3576,7 +3881,7 @@ var TAU = 6.2832;
 var GOLD = 2.39996;
 var MIN_D2 = 25;
 var MAX_V = 60;
-var Base = typeof HTMLElement !== "undefined" ? HTMLElement : class { };
+var Base = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
 var POS_KEY = "qg:positions";
 var POS_MAX = 12e3;
 var VIEW_KEY = "qg:views";
@@ -3598,7 +3903,7 @@ var makeStore = (key, max) => {
 				const ks = Object.keys(cache), n = ks.length - max;
 				for (let i = 0; i < n; i++) delete cache[ks[i]];
 				localStorage.setItem(key, JSON.stringify(cache));
-			} catch { }
+			} catch {}
 		}
 	};
 };
@@ -3609,21 +3914,21 @@ var viewStore = () => viewStorage.load();
 var posFlush = () => posStorage.flush();
 var viewFlush = () => viewStorage.flush();
 var posHash = (s) => {
-	let h1 = 3735928559, h2 = 1103547991;
+	let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
 	for (let i = 0; i < s.length; i++) {
 		const ch = s.charCodeAt(i);
-		h1 = Math.imul(h1 ^ ch, 2654435761);
-		h2 = Math.imul(h2 ^ ch, 1597334677);
+		h1 = Math.imul(h1 ^ ch, 0x9e3779b1);
+		h2 = Math.imul(h2 ^ ch, 0x5f356495);
 	}
-	h1 = Math.imul(h1 ^ h1 >>> 16, 2246822507) ^ Math.imul(h2 ^ h2 >>> 13, 3266489909);
-	h2 = Math.imul(h2 ^ h2 >>> 16, 2246822507) ^ Math.imul(h1 ^ h1 >>> 13, 3266489909);
+	h1 = Math.imul(h1 ^ h1 >>> 16, 0x85ebca6b) ^ Math.imul(h2 ^ h2 >>> 13, 0xc2b2ae35);
+	h2 = Math.imul(h2 ^ h2 >>> 16, 0x85ebca6b) ^ Math.imul(h1 ^ h1 >>> 13, 0xc2b2ae35);
 	return (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
 };
 var quadsKey = (quads) => {
 	let sum = 0, xr = 0;
 	for (const q of quads) {
 		if (!q?.subject || !q?.predicate || !q?.object) continue;
-		let h = 2166136261;
+		let h = 0x811c9dc5;
 		for (const t of [
 			q.subject,
 			q.predicate,
@@ -3631,7 +3936,7 @@ var quadsKey = (quads) => {
 			q.graph
 		]) {
 			const s = (t?.termType ?? "") + "\n" + (t?.value ?? "") + "\n" + (t?.datatype?.value ?? t?.language ?? "");
-			h ^= 2654435769;
+			h ^= 0x9e3779b9;
 			for (let i = 0; i < s.length; i++) {
 				h ^= s.charCodeAt(i);
 				h = Math.imul(h, 16777619);
@@ -3644,13 +3949,13 @@ var quadsKey = (quads) => {
 	return sum.toString(36) + "." + xr.toString(36);
 };
 var hash$1 = (s) => {
-	let h = 2166136261;
+	let h = 0x811c9dc5;
 	for (let i = 0; i < s.length; i++) {
 		h ^= s.charCodeAt(i);
 		h = Math.imul(h, 16777619);
 	}
 	h ^= h >>> 15;
-	h = Math.imul(h, 2246822507);
+	h = Math.imul(h, 0x85ebca6b);
 	h ^= h >>> 13;
 	return h >>> 0;
 };
@@ -3778,7 +4083,7 @@ var Layout = class {
 	/** Rebuild Barnes-Hut quadtree. nb: -2 empty leaf, -1 internal, >=0 leaf body. */
 	_build() {
 		const { x, y, n } = this;
-		let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+		let x0 = 1e400, y0 = 1e400, x1 = -1e400, y1 = -1e400;
 		for (let i = 0; i < n; i++) {
 			const a = x[i], b = y[i];
 			if (a < x0) x0 = a;
@@ -3801,7 +4106,7 @@ var Layout = class {
 	_insert(i) {
 		const { x, y, mass, nm, nsx, nsy, nb, ch } = this, px = x[i], py = y[i], m = mass[i];
 		let nd = 0, cx = this._cx, cy = this._cy, hw = this._hw, depth = 0;
-		for (; ;) {
+		for (;;) {
 			nm[nd] += m;
 			nsx[nd] += px * m;
 			nsy[nd] += py * m;
@@ -3951,7 +4256,7 @@ function seedLayout(n, ls, lt, off, adj, order, x, y, placed, L) {
 		bfs();
 	}
 }
-var CSS = `:host{display:block;position:relative;height:480px;overflow:hidden;color:#eee;touch-action:none;user-select:none;-webkit-user-select:none;background:#1a1a1a}
+var CSS$1 = `:host{display:block;position:relative;height:480px;overflow:hidden;color:#eee;touch-action:none;user-select:none;-webkit-user-select:none;background:#1a1a1a}
 canvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;background:#1a1a1a}
 .hud{position:absolute;left:8px;top:6px;font:11px/1.2 system-ui,sans-serif;opacity:.6;pointer-events:none;display:flex;gap:8px;align-items:center;color:#ccc}
 .bar{width:44px;height:3px;border-radius:2px;background:#444;overflow:hidden}.bar i{display:block;height:100%;width:0;background:#1D9E75}
@@ -3978,7 +4283,7 @@ var QuadGraph = class extends Base {
 	constructor() {
 		super();
 		const root = this.attachShadow({ mode: "open" });
-		root.innerHTML = `<style>${CSS}</style><canvas></canvas><div class="hud"><span></span><div class="bar"><i></i></div></div><div class="tip"></div><div class="graphs"><div class="graphs-header"><span>Graphs</span><span class="graphs-toggle"><svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 3.5 5 6.5 8 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><div class="graphs-list"></div></div>`;
+		root.innerHTML = `<style>${CSS$1}</style><canvas></canvas><div class="hud"><span></span><div class="bar"><i></i></div></div><div class="tip"></div><div class="graphs"><div class="graphs-header"><span>Graphs</span><span class="graphs-toggle"><svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 3.5 5 6.5 8 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><div class="graphs-list"></div></div>`;
 		this._cv = root.querySelector("canvas");
 		this._g2 = this._cv.getContext("2d");
 		this._stat = root.querySelector(".hud span");
@@ -4395,7 +4700,7 @@ var QuadGraph = class extends Base {
 		let s = m ? m[1] : iri;
 		try {
 			s = decodeURIComponent(s);
-		} catch { }
+		} catch {}
 		return s;
 	}
 	_shortenGraphName(iri) {
@@ -4468,7 +4773,7 @@ var QuadGraph = class extends Base {
 	}
 	_saveView() {
 		const L = this._L, v = this._v, k = this._viewKey(), o = viewStore();
-		let bi = -1, bd = Infinity, cx = (this._w / 2 - v.x) / v.k, cy = (this._h / 2 - v.y) / v.k;
+		let bi = -1, bd = 1e400, cx = (this._w / 2 - v.x) / v.k, cy = (this._h / 2 - v.y) / v.k;
 		for (let i = 0; i < L.n; i++) {
 			const dx = L.x[i] - cx, dy = L.y[i] - cy, d = dx * dx + dy * dy;
 			if (d < bd) {
@@ -4550,7 +4855,7 @@ var QuadGraph = class extends Base {
 			vy += (y[i] - my) ** 2;
 		}
 		const lx = 3 * Math.sqrt(vx / n) + 20, ly = 3 * Math.sqrt(vy / n) + 20;
-		let a = Infinity, b = Infinity, c = -Infinity, d = -Infinity;
+		let a = 1e400, b = 1e400, c = -1e400, d = -1e400;
 		for (let i = 0; i < n; i++) if (Math.abs(x[i] - mx) <= lx && Math.abs(y[i] - my) <= ly) {
 			if (x[i] < a) a = x[i];
 			if (x[i] > c) c = x[i];
@@ -5043,38 +5348,254 @@ var QuadGraph = class extends Base {
 var IS_BROWSER = typeof HTMLElement !== "undefined" && typeof customElements !== "undefined" && typeof document !== "undefined";
 if (IS_BROWSER && !customElements.get("quad-graph")) customElements.define("quad-graph", QuadGraph);
 var graph_default = IS_BROWSER ? QuadGraph : void 0;
-// shapes/validator.js
+// src/datatypes.js
 /**
-* Zero-dependency SHACL Core validator for the MD-LD ecosystem.
+* mdld-datatypes.js — XSD datatype registry.
+*
+* One table of the built-in datatypes the engine understands, each with a
+* lexical-space test (is this string a valid lexical form?), an optional
+* cast (lexical → native JS value for POJO extraction), and optional
+* numeric coercion. `checkLiterals()` runs the standalone ill-typed-literal
+* sweep; `castLiteral()`/`toNumber()` in evaluate.js consume the same table,
+* so validation, extraction, and comparison share one source of truth.
+*
+* Datatypes not in the table are skipped — we can only assert ill-typedness
+* where we know the lexical grammar. Coverage is deliberately the types the
+* engine already casts/compares, plus trivially-checkable binary forms.
+*/
+var XSD = "http://www.w3.org/2001/XMLSchema#";
+var INT_LEX = /^[+-]?\d+$/;
+var DEC_LEX = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+var FLOAT_LEX = /^(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[+-]?INF|NaN)$/;
+var BOOL_LEX = /^(?:true|false|1|0)$/;
+var HEX_LEX = /^(?:[0-9a-fA-F]{2})*$/;
+var B64_LEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+String.raw`(?:Z|[+-]\d{2}:\d{2})`;
+var DATE_RE = /^(-?\d{4,})-(\d{2})-(\d{2})$/;
+var TIME_RE = /^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$/;
+var DATETIME_RE = /^(-?\d{4,})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$/;
+var GYEAR_RE = /^(-?\d{4,})(Z|[+-]\d{2}:\d{2})?$/;
+var GYEARMON_RE = /^(-?\d{4,})-(\d{2})(Z|[+-]\d{2}:\d{2})?$/;
+var GMON_RE = /^--(\d{2})(Z|[+-]\d{2}:\d{2})?$/;
+var GMONTHDAY_RE = /^--(\d{2})-(\d{2})(Z|[+-]\d{2}:\d{2})?$/;
+var GDAY_RE = /^---(\d{2})(Z|[+-]\d{2}:\d{2})?$/;
+var DAYS_IN_MONTH = [
+	31,
+	28,
+	31,
+	30,
+	31,
+	30,
+	31,
+	31,
+	30,
+	31,
+	30,
+	31
+];
+var isLeap = (y) => y % 4 === 0 && y % 100 !== 0 || y % 400 === 0;
+function validDateParts(y, m, d) {
+	if (y === 0 || m < 1 || m > 12 || d < 1) return false;
+	return d <= (m === 2 && isLeap(y) ? 29 : DAYS_IN_MONTH[m - 1]);
+}
+function validMonthDay(m, d) {
+	if (m < 1 || m > 12 || d < 1) return false;
+	return d <= (m === 2 ? 29 : DAYS_IN_MONTH[m - 1]);
+}
+function validTimeParts(h, m, s, tz) {
+	if (h > 23 || m > 59 || s > 59) return false;
+	if (tz === void 0) return true;
+	if (tz === "Z") return true;
+	const t = /^([+-])(\d{2}):(\d{2})$/.exec(tz);
+	if (!t) return false;
+	const th = +t[2], tm = +t[3];
+	return th <= 14 && tm <= 59 && (th < 14 || tm === 0);
+}
+var numericCast = (v) => {
+	const n = Number(v);
+	return Number.isNaN(n) ? v : n;
+};
+var floatCast = (v) => {
+	if (v === "INF" || v === "+INF") return 1e400;
+	if (v === "-INF") return -1e400;
+	if (v === "NaN") return NaN;
+	return numericCast(v);
+};
+var boolCast = (v) => v === "true" || v === "1";
+var dateCast = (v) => {
+	const d = new Date(v);
+	return Number.isNaN(d.getTime()) ? v : d;
+};
+/** Integer family: lexical digits + optional sign, bounded value space via BigInt. */
+var intDef = (min, max) => ({
+	test: (v) => {
+		if (!INT_LEX.test(v)) return false;
+		if (min === null) return true;
+		const n = BigInt(v);
+		return n >= min && n <= max;
+	},
+	cast: numericCast,
+	reason: (v) => INT_LEX.test(v) ? "out of range" : "invalid lexical form"
+});
+/** date: regex captures feed the component validators. */
+var dateDef = (re) => ({
+	test: (v) => {
+		const m = re.exec(v);
+		return !!m && validDateParts(+m[1], +m[2], +m[3]);
+	},
+	cast: dateCast
+});
+/** @type {Object<string, {test: Function, cast?: Function, reason?: string}>} */
+var DATATYPES = {};
+function def(local, d) {
+	DATATYPES[XSD + local] = d;
+}
+def("integer", intDef(null, null));
+def("int", intDef(-2147483648n, 2147483647n));
+def("long", intDef(-9223372036854775808n, 9223372036854775807n));
+def("short", intDef(-32768n, 32767n));
+def("byte", intDef(-128n, 127n));
+def("nonNegativeInteger", intDef(0n, null));
+def("positiveInteger", intDef(1n, null));
+def("nonPositiveInteger", intDef(null, 0n));
+def("negativeInteger", intDef(null, -1n));
+def("unsignedLong", intDef(0n, 18446744073709551615n));
+def("unsignedInt", intDef(0n, 4294967295n));
+def("unsignedShort", intDef(0n, 65535n));
+def("unsignedByte", intDef(0n, 255n));
+def("decimal", {
+	test: (v) => DEC_LEX.test(v),
+	cast: numericCast
+});
+def("float", {
+	test: (v) => FLOAT_LEX.test(v),
+	cast: floatCast
+});
+def("double", {
+	test: (v) => FLOAT_LEX.test(v),
+	cast: floatCast
+});
+def("boolean", {
+	test: (v) => BOOL_LEX.test(v),
+	cast: boolCast
+});
+def("date", dateDef(DATE_RE));
+def("time", {
+	test: (v) => {
+		const m = TIME_RE.exec(v);
+		return !!m && validTimeParts(+m[1], +m[2], +m[3], m[4]);
+	},
+	cast: dateCast
+});
+def("dateTime", {
+	test: (v) => {
+		const m = DATETIME_RE.exec(v);
+		return !!m && validDateParts(+m[1], +m[2], +m[3]) && validTimeParts(+m[4], +m[5], +m[6], m[7]);
+	},
+	cast: dateCast
+});
+def("dateTimeStamp", {
+	test: (v) => {
+		const m = DATETIME_RE.exec(v);
+		return !!m && m[7] !== void 0 && validDateParts(+m[1], +m[2], +m[3]) && validTimeParts(+m[4], +m[5], +m[6], m[7]);
+	},
+	cast: dateCast
+});
+def("gYear", {
+	test: (v) => {
+		const m = GYEAR_RE.exec(v);
+		return !!m && +m[1] !== 0;
+	},
+	cast: dateCast
+});
+def("gYearMonth", {
+	test: (v) => {
+		const m = GYEARMON_RE.exec(v);
+		return !!m && +m[1] !== 0 && +m[2] >= 1 && +m[2] <= 12;
+	},
+	cast: dateCast
+});
+def("gMonth", {
+	test: (v) => {
+		const m = GMON_RE.exec(v);
+		return !!m && +m[1] >= 1 && +m[1] <= 12;
+	},
+	cast: dateCast
+});
+def("gMonthDay", {
+	test: (v) => {
+		const m = GMONTHDAY_RE.exec(v);
+		return !!m && validMonthDay(+m[1], +m[2]);
+	},
+	cast: dateCast
+});
+def("gDay", {
+	test: (v) => {
+		const m = GDAY_RE.exec(v);
+		return !!m && +m[1] >= 1 && +m[1] <= 31;
+	},
+	cast: dateCast
+});
+def("duration", { test: (v) => /^-?P(?:(?:\d+(?:\.\d+)?)Y)?(?:(?:\d+(?:\.\d+)?)M)?(?:(?:\d+(?:\.\d+)?)D)?(?:T(?:(?:\d+(?:\.\d+)?)H)?(?:(?:\d+(?:\.\d+)?)M)?(?:(?:\d+(?:\.\d+)?)S)?)?$/.test(v) && /\d/.test(v.slice(v.startsWith("-") ? 2 : 1)) });
+def("hexBinary", { test: (v) => HEX_LEX.test(v) });
+def("base64Binary", { test: (v) => B64_LEX.test(v) });
+/**
+* Scan quads for ill-typed literals — `^^datatype` values whose lexical form
+* cannot map to the declared datatype's value space (RDF 1.1 Concepts §5.1).
+* Only registry datatypes are checked; everything else passes through.
+*
+* @param {Iterable} quads - quad objects with .subject/.predicate/.object terms
+* @returns {Array<{subject: string, predicate: string, value: string, datatype: string, reason: string}>}
+*/
+function checkLiterals(quads) {
+	const bad = [];
+	for (const q of quads) {
+		const o = q.object;
+		if (o?.termType !== "Literal" || !o.datatype) continue;
+		const d = DATATYPES[o.datatype.value];
+		if (!d || d.test(o.value)) continue;
+		bad.push({
+			subject: q.subject?.value ?? null,
+			predicate: q.predicate?.value ?? null,
+			value: o.value,
+			datatype: o.datatype.value,
+			reason: typeof d.reason === "function" ? d.reason(o.value) : d.reason || "invalid lexical form"
+		});
+	}
+	return bad;
+}
+// src/evaluate.js
+/**
+* mdld-shapes.js — Zero-dependency SHACL Core validator for the MD-LD ecosystem.
 *
 * Single-file implementation: ~1200 LOC, no external deps.
 * Implements W3C SHACL Core (REC-shacl-20170720 + 1.2 Core WD).
 *
 * Usage:
-*   import { validate, Validator, createShapeDetector } from './mdld-parse.js'
+*   import { validate, Validator, createShapeDetector } from './mdld-shapes.js'
 *   const report = validate({ quads })           // auto-classify shapes + data
 *   const report = validate({ shapes, data })     // pre-separated
 */
 var RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 var RDFS = "http://www.w3.org/2000/01/rdf-schema#";
 var SH = "http://www.w3.org/ns/shacl#";
-var XSD = "http://www.w3.org/2001/XMLSchema#";
-var nn = (v) => ({
-	termType: "NamedNode",
-	value: v,
-	equals(t) {
-		return t && t.termType === "NamedNode" && t.value === v;
-	}
-});
+var nn = (v) => DataFactory.namedNode(v);
 var RDF_TYPE = nn(RDF + "type");
 var RDF_FIRST = nn(RDF + "first");
 var RDF_REST = nn(RDF + "rest");
 var RDF_NIL = nn(RDF + "nil");
 var SH_NS = SH;
+var TERM_KEY = Symbol("mdld.termKey");
 function termKey(t) {
 	if (!t) return "";
-	if (t.termType === "Literal") return `"${t.value}"${t.datatype?.value || ""}@${t.language || ""}`;
-	return `${t.termType}:${t.value}`;
+	let k = t[TERM_KEY];
+	if (k === void 0) {
+		k = t.termType === "Literal" ? `"${t.value}"${t.datatype?.value || ""}@${t.language || ""}` : `${t.termType}:${t.value}`;
+		try {
+			t[TERM_KEY] = k;
+		} catch {}
+	}
+	return k;
 }
 function termEquals(a, b) {
 	if (!a || !b) return false;
@@ -5102,6 +5623,8 @@ var Store = class Store {
 	#bySubject = /* @__PURE__ */ new Map();
 	#byPredicate = /* @__PURE__ */ new Map();
 	#byObject = /* @__PURE__ */ new Map();
+	#bySP = null;
+	#propsCache = null;
 	constructor(quads) {
 		if (quads) for (const q of quads) this.add(q);
 	}
@@ -5114,21 +5637,25 @@ var Store = class Store {
 		this.#addToIndex(this.#bySubject, q.subject, q);
 		this.#addToIndex(this.#byPredicate, q.predicate, q);
 		this.#addToIndex(this.#byObject, q.object, q);
+		this.#bySP = null;
+		this.#propsCache?.clear();
 		return this;
 	}
 	delete(q) {
-		for (const x of this.match(q.subject, q.predicate, q.object)) {
+		for (const x of this.matchArr(q.subject, q.predicate, q.object)) {
 			if (!quadEq(x, q)) continue;
 			this.#quads.delete(x);
 			this.#deleteFromIndex(this.#bySubject, x.subject, x);
 			this.#deleteFromIndex(this.#byPredicate, x.predicate, x);
 			this.#deleteFromIndex(this.#byObject, x.object, x);
+			this.#bySP = null;
+			this.#propsCache?.clear();
 			break;
 		}
 		return this;
 	}
 	has(q) {
-		for (const x of this.match(q.subject, q.predicate, q.object)) if (quadEq(x, q)) return true;
+		for (const x of this.matchArr(q.subject, q.predicate, q.object)) if (quadEq(x, q)) return true;
 		return false;
 	}
 	*[Symbol.iterator]() {
@@ -5142,6 +5669,16 @@ var Store = class Store {
 		const r = [];
 		for (const q of candidates) if ((!s || termEquals(q.subject, s)) && (!p || termEquals(q.predicate, p)) && (!o || termEquals(q.object, o)) && (!g || termEquals(q.graph, g))) r.push(q);
 		return new Store(r);
+	}
+	/** Internal fast path: same matching, plain array out — no Store rebuild. */
+	matchArr(s, p, o, g) {
+		let candidates = this.#quads;
+		if (s) candidates = this.#getSmaller(candidates, this.#bySubject, s);
+		if (p) candidates = this.#getSmaller(candidates, this.#byPredicate, p);
+		if (o) candidates = this.#getSmaller(candidates, this.#byObject, o);
+		const r = [];
+		for (const q of candidates) if ((!s || termEquals(q.subject, s)) && (!p || termEquals(q.predicate, p)) && (!o || termEquals(q.object, o)) && (!g || termEquals(q.graph, g))) r.push(q);
+		return r;
 	}
 	#addToIndex(index, term, quad) {
 		const key = termKey(term);
@@ -5161,23 +5698,84 @@ var Store = class Store {
 		if (!indexed) return EMPTY_QUADS;
 		return indexed.size < current.size ? indexed : current;
 	}
+	/**
+	* Lazily-built (subject,predicate) → object-terms adjacency — the hot
+	* valuesOf(focus, path) pattern. Returns the internal array; callers that
+	* mutate must copy. Graph term is not indexed (matches matchArr with g=null).
+	*/
+	objectsOf(s, p) {
+		if (!this.#bySP) {
+			this.#bySP = /* @__PURE__ */ new Map();
+			for (const q of this.#quads) {
+				const sk = termKey(q.subject);
+				let m = this.#bySP.get(sk);
+				if (!m) this.#bySP.set(sk, m = /* @__PURE__ */ new Map());
+				const pk = termKey(q.predicate);
+				let arr = m.get(pk);
+				if (!arr) m.set(pk, arr = []);
+				arr.push(q.object);
+			}
+		}
+		return this.#bySP.get(termKey(s))?.get(termKey(p)) || EMPTY_ARRAY;
+	}
+	/**
+	* valuesOf fast path: (subject,predicate) → object terms, memoized per
+	* store on term identity. Returns a shared frozen array — callers must not
+	* mutate (misses are indistinguishable from hits, so mutation would corrupt
+	* the cache; freeze makes that a loud error instead). Identity keys stay
+	* correct for non-interned terms: an equal-but-distinct term simply gets
+	* its own entry computed through the value-based objectsOf above.
+	*/
+	valuesCached(s, p) {
+		if (!s || !p) return FROZEN_EMPTY;
+		return this.propsOf(s).get(termKey(p)) || FROZEN_EMPTY;
+	}
+	/**
+	* All (predicate → object terms) for one subject, built once per subject
+	* from the subject index. Validation queries dozens of paths per focus
+	* node; this turns each into a single Map.get on memoized termKey strings
+	* instead of a nested lookup + allocation. Value-keyed, so equal-but-
+	* distinct term objects (non-interned user quads) still hit correctly.
+	*/
+	propsOf(s) {
+		const sk = termKey(s);
+		let c = this.#propsCache;
+		if (!c) this.#propsCache = c = /* @__PURE__ */ new Map();
+		let m = c.get(sk);
+		if (m === void 0) {
+			m = /* @__PURE__ */ new Map();
+			const quads = this.#bySubject.get(sk);
+			if (quads) for (const q of quads) {
+				const pk = termKey(q.predicate);
+				let arr = m.get(pk);
+				if (!arr) m.set(pk, arr = []);
+				arr.push(q.object);
+			}
+			for (const [k, arr] of m) m.set(k, Object.freeze(arr));
+			c.set(sk, m);
+		}
+		return m;
+	}
 };
+var EMPTY_ARRAY = [];
+var FROZEN_EMPTY = Object.freeze([]);
 var EMPTY_QUADS = /* @__PURE__ */ new Set();
 function quadEq(a, b) {
 	return termEquals(a.subject, b.subject) && termEquals(a.predicate, b.predicate) && termEquals(a.object, b.object) && termEquals(a.graph, b.graph);
 }
 function valuesOf(ds, subject, predicate) {
+	if (subject && predicate && typeof ds.valuesCached === "function") return ds.valuesCached(subject, predicate);
 	const out = [];
-	for (const q of ds.match(subject, predicate, null)) out.push(q.object);
+	for (const q of ds.matchArr(subject, predicate, null)) out.push(q.object);
 	return out;
 }
 var RDFS_SUB_PROPERTY_OF = nn(RDFS + "subPropertyOf");
 /** Values of predicate p on subject s, including rdfs:subPropertyOf descendants (data-side entailment). */
 function valuesOfWithSubProps(ds, subject, predicate) {
-	const out = valuesOf(ds, subject, predicate);
+	const out = valuesOf(ds, subject, predicate).slice();
 	const supers = /* @__PURE__ */ new Set([termKey(predicate)]);
 	const queue = [predicate];
-	for (let i = 0; i < queue.length; i++) for (const q of ds.match(null, RDFS_SUB_PROPERTY_OF, queue[i])) {
+	for (let i = 0; i < queue.length; i++) for (const q of ds.matchArr(null, RDFS_SUB_PROPERTY_OF, queue[i])) {
 		const k = termKey(q.subject);
 		if (!supers.has(k)) {
 			supers.add(k);
@@ -5185,7 +5783,7 @@ function valuesOfWithSubProps(ds, subject, predicate) {
 		}
 	}
 	if (supers.size > 1) {
-		for (const q of ds.match(subject, null, null)) if (supers.has(termKey(q.predicate)) && !out.some((v) => termEquals(v, q.object))) out.push(q.object);
+		for (const q of ds.matchArr(subject, null, null)) if (supers.has(termKey(q.predicate)) && !out.some((v) => termEquals(v, q.object))) out.push(q.object);
 	}
 	return out;
 }
@@ -5225,7 +5823,7 @@ function subParentsOf(ds, c) {
 	if (!c.subParents) {
 		c.subParents = /* @__PURE__ */ new Map();
 		c.subChildren = /* @__PURE__ */ new Map();
-		for (const q of ds.match(null, nn(RDFS + "subClassOf"), null)) {
+		for (const q of ds.matchArr(null, nn(RDFS + "subClassOf"), null)) {
 			const sk = termKey(q.subject), ok = termKey(q.object);
 			(c.subParents.get(sk) || c.subParents.set(sk, []).get(sk)).push(ok);
 			(c.subChildren.get(ok) || c.subChildren.set(ok, []).get(ok)).push(sk);
@@ -5240,11 +5838,14 @@ function subChildrenOf(ds, c) {
 function typeIndex(ds, c) {
 	if (!c.typeIdx) {
 		c.typeIdx = /* @__PURE__ */ new Map();
-		for (const q of ds.match(null, RDF_TYPE, null)) {
+		c.keyToTerm = /* @__PURE__ */ new Map();
+		for (const q of ds.matchArr(null, RDF_TYPE, null)) {
 			const ok = termKey(q.object);
 			let set = c.typeIdx.get(ok);
 			if (!set) c.typeIdx.set(ok, set = /* @__PURE__ */ new Set());
-			set.add(termKey(q.subject));
+			const sk = termKey(q.subject);
+			set.add(sk);
+			if (!c.keyToTerm.has(sk)) c.keyToTerm.set(sk, q.subject);
 		}
 	}
 	return c.typeIdx;
@@ -5285,7 +5886,10 @@ function instancesOf(ds, classIRI) {
 	const subjects = /* @__PURE__ */ new Set();
 	for (const cls of classes) for (const sk of tidx.get(cls) || []) subjects.add(sk);
 	out = [];
-	for (const q of ds.match(null, RDF_TYPE, null)) if (subjects.has(termKey(q.subject))) out.push(q.subject);
+	for (const sk of subjects) {
+		const t = c.keyToTerm.get(sk);
+		if (t) out.push(t);
+	}
 	c.instances.set(ck, out);
 	return out;
 }
@@ -5366,8 +5970,7 @@ var CONSTRAINT_PREDICATES = [
 	"ignoredProperties",
 	"qualifiedValueShape",
 	"qualifiedMinCount",
-	"qualifiedMaxCount",
-	"js"
+	"qualifiedMaxCount"
 ];
 var SUPPORTED_VOCABULARY = {
 	constraints: new Set(CONSTRAINT_PREDICATES),
@@ -5405,14 +6008,14 @@ function sh(v) {
 }
 function findShapes(shapesDS) {
 	const shapes = /* @__PURE__ */ new Set();
-	for (const q of shapesDS.match(null, RDF_TYPE, nn(SH + "NodeShape"))) shapes.add(termKey(q.subject));
+	for (const q of shapesDS.matchArr(null, RDF_TYPE, nn(SH + "NodeShape"))) shapes.add(termKey(q.subject));
 	for (const pred of [
 		"targetClass",
 		"targetNode",
 		"targetSubjectsOf",
 		"targetObjectsOf",
 		"target"
-	]) for (const q of shapesDS.match(null, sh(pred), null)) shapes.add(termKey(q.subject));
+	]) for (const q of shapesDS.matchArr(null, sh(pred), null)) shapes.add(termKey(q.subject));
 	return [...shapes];
 }
 function getShapeTerm(shapesDS, key) {
@@ -5563,11 +6166,6 @@ function extractConstraints(shapesDS, shapeTerm) {
 				closed: raw !== false && !(isLiteral(raw) && ["false", "0"].includes(raw.value.toLowerCase())),
 				ignoredProperties: p.ignoredProperties ? readListParam(p.ignoredProperties) : []
 			})
-		},
-		{
-			param: "js",
-			component: "JSConstraintComponent",
-			many: true
 		}
 	];
 	for (const spec of specs) {
@@ -5613,7 +6211,8 @@ function getShapeInfo(shapesDS, shapeTerm, cache) {
 		deactivated,
 		isPropertyShape: valuesOf(shapesDS, shapeTerm, RDF_TYPE).some((t) => t.value === SH + "PropertyShape") || valuesOf(shapesDS, shapeTerm, sh("path")).length > 0,
 		pathTerms: valuesOf(shapesDS, shapeTerm, sh("path")),
-		propertyShapes: valuesOf(shapesDS, shapeTerm, sh("property"))
+		propertyShapes: valuesOf(shapesDS, shapeTerm, sh("property")),
+		vacuousOnEmpty: constraints.every((c) => !PROPERTY_LEVEL_COMPONENTS.has(c.component))
 	};
 	cache.set(key, info);
 	return info;
@@ -5623,8 +6222,8 @@ function resolveTargets(dataDS, shapesDS, shapeTerm) {
 	for (const cls of valuesOf(shapesDS, shapeTerm, sh("targetClass"))) targets.push(...instancesOf(dataDS, cls));
 	for (const node of valuesOf(shapesDS, shapeTerm, sh("targetNode"))) targets.push(node);
 	for (const node of valuesOf(shapesDS, shapeTerm, sh("target"))) targets.push(node);
-	for (const pred of valuesOf(shapesDS, shapeTerm, sh("targetSubjectsOf"))) for (const q of dataDS.match(null, pred, null)) targets.push(q.subject);
-	for (const pred of valuesOf(shapesDS, shapeTerm, sh("targetObjectsOf"))) for (const q of dataDS.match(null, pred, null)) targets.push(q.object);
+	for (const pred of valuesOf(shapesDS, shapeTerm, sh("targetSubjectsOf"))) for (const q of dataDS.matchArr(null, pred, null)) targets.push(q.subject);
+	for (const pred of valuesOf(shapesDS, shapeTerm, sh("targetObjectsOf"))) for (const q of dataDS.matchArr(null, pred, null)) targets.push(q.object);
 	const seen = /* @__PURE__ */ new Set();
 	return targets.filter((t) => {
 		const k = termKey(t);
@@ -5642,7 +6241,7 @@ function resolvePath(dataDS, shapesDS, focusNode, pathTerm) {
 			const pred = isBlankNode(inverse) ? null : inverse;
 			if (pred) {
 				const out = [];
-				for (const q of dataDS.match(null, pred, focusNode)) out.push(q.subject);
+				for (const q of dataDS.matchArr(null, pred, focusNode)) out.push(q.subject);
 				return out;
 			}
 		}
@@ -5666,7 +6265,7 @@ function resolvePath(dataDS, shapesDS, focusNode, pathTerm) {
 				for (const step of steps) nodes = nodes.flatMap((n) => resolvePath(dataDS, shapesDS, n, step));
 				return nodes;
 			}
-		} catch { }
+		} catch {}
 	}
 	return [];
 }
@@ -5680,6 +6279,19 @@ function hasPathStructure(shapesDS, term) {
 		"zeroOrOnePath"
 	]) if (valuesOf(shapesDS, term, sh(p)).length > 0) return true;
 	return valuesOf(shapesDS, term, RDF_FIRST).length > 0 || valuesOf(shapesDS, term, RDF_REST).length > 0;
+}
+var simplePathCache = /* @__PURE__ */ new WeakMap();
+function isSimplePathTerm(shapesDS, term) {
+	if (!isNamedNode(term)) return false;
+	let m = simplePathCache.get(shapesDS);
+	if (!m) simplePathCache.set(shapesDS, m = /* @__PURE__ */ new Map());
+	const k = termKey(term);
+	let v = m.get(k);
+	if (v === void 0) {
+		v = !hasPathStructure(shapesDS, term);
+		m.set(k, v);
+	}
+	return v;
 }
 /**
 * All predicate IRIs reachable inside a path term — the plain predicate for
@@ -5704,7 +6316,7 @@ function pathPredicates(shapesDS, pathTerm) {
 		if (alt.length > 0) {
 			try {
 				readList(shapesDS, alt[0]).forEach(walk);
-			} catch { }
+			} catch {}
 			return;
 		}
 		for (const p of [
@@ -5724,7 +6336,7 @@ function pathPredicates(shapesDS, pathTerm) {
 				steps.forEach(walk);
 				return;
 			}
-		} catch { }
+		} catch {}
 	};
 	walk(pathTerm);
 	return out;
@@ -5753,14 +6365,9 @@ function transitive(ds, start, pred, includeStart) {
 }
 function toNumber(t) {
 	if (!isLiteral(t)) return NaN;
-	const v = t.value;
-	if (t.datatype) {
-		const dt = t.datatype.value;
-		if (dt === XSD + "integer" || dt === XSD + "int" || dt === XSD + "long" || dt === XSD + "short" || dt === XSD + "byte" || dt === XSD + "nonNegativeInteger" || dt === XSD + "positiveInteger" || dt === XSD + "unsignedInt" || dt === XSD + "unsignedLong") return parseInt(v, 10);
-		if (dt === XSD + "decimal" || dt === XSD + "float" || dt === XSD + "double") return parseFloat(v);
-	}
-	const n = Number(v);
-	return isNaN(n) ? NaN : n;
+	const def = t.datatype ? DATATYPES[t.datatype.value] : null;
+	const n = def?.cast ? def.cast(t.value) : Number(t.value);
+	return typeof n === "number" ? n : NaN;
 }
 function toDate(t) {
 	if (!isLiteral(t)) return NaN;
@@ -5784,31 +6391,6 @@ function checkNodeKind(value, nodeKindIRI) {
 		case "IRIOrLiteral": return isNamedNode(value) || isLiteral(value);
 		default: return true;
 	}
-}
-/** Lexical form passed to sh:js scripts as `value` (literal lexical / IRI / blank label). */
-function jsValue(t) {
-	return t ? t.value : null;
-}
-/**
-* Compile a sh:script body into a callable function.
-* Same realm, no sandbox: the script runs with validator helpers in scope —
-* value, term, focusNode, values, graph, termEquals, valuesOf.
-*/
-function compileJs(src, shapeTerm) {
-	try {
-		return new Function("value", "term", "focusNode", "values", "graph", "termEquals", "valuesOf", src);
-	} catch (e) {
-		throw new Error(`sh:js compile error in shape ${shapeTerm?.value}: ${e.message}`);
-	}
-}
-/** Resolve the JS source for a sh:js parameter (JSConstraint node or inline literal). */
-function jsSource(shapesDS, jsTerm) {
-	if (isLiteral(jsTerm)) return jsTerm.value;
-	const scripts = valuesOf(shapesDS, jsTerm, sh("script"));
-	if (scripts.length > 0) return scripts[0].value;
-	const alt = valuesOf(shapesDS, jsTerm, sh("js"));
-	if (alt.length > 0 && isLiteral(alt[0])) return alt[0].value;
-	throw new Error(`sh:js constraint ${jsTerm?.value} has no sh:script`);
 }
 /** Invert an MD-LD context {prefix: iri} into a longest-first [iri, prefix] list for message shortening. */
 function buildPrefixes(context) {
@@ -6055,24 +6637,10 @@ function evalConstraint(constraint, dataDS, shapesDS, focusNode, value, values, 
 			}
 			for (const ig of params.ignoredProperties || []) allowedPreds.add(termKey(ig));
 			allowedPreds.add(termKey(RDF_TYPE));
-			for (const q of dataDS.match(focusNode, null, null)) if (!allowedPreds.has(termKey(q.predicate))) violations.push(viol({
+			for (const q of dataDS.matchArr(focusNode, null, null)) if (!allowedPreds.has(termKey(q.predicate))) violations.push(viol({
 				path: q.predicate,
 				value: q.object
 			}));
-			break;
-		}
-		case "JSConstraintComponent": {
-			if (!ctx.allowJS) break;
-			const src = jsSource(shapesDS, params.js);
-			ctx.jsCache ??= /* @__PURE__ */ new Map();
-			const key = termKey(params.js);
-			let fn = ctx.jsCache.get(key);
-			if (!fn) {
-				fn = compileJs(src, ctx.shapeTerm);
-				ctx.jsCache.set(key, fn);
-			}
-			const boundValuesOf = (s, p) => valuesOf(dataDS, s, p);
-			if (!fn(jsValue(value), value, focusNode, values, dataDS, termEquals, boundValuesOf)) violations.push(viol());
 			break;
 		}
 		case "QualifiedMinCountConstraintComponent":
@@ -6136,25 +6704,42 @@ function validateNodeAgainstShape(dataDS, shapesDS, shapeTerm, focusNode, parent
 		...parentCtx,
 		shapeTerm
 	};
-	if (isPropertyShape) for (const pathTerm of pathTerms) {
-		const values = resolvePath(dataDS, shapesDS, focusNode, pathTerm);
-		const propCtx = {
-			...ctx,
-			path: pathTerm
-		};
-		for (const c of constraints) if (PROPERTY_LEVEL_COMPONENTS.has(c.component)) violations.push(...evalConstraint(c, dataDS, shapesDS, focusNode, focusNode, values, propCtx));
-		else for (const v of values) violations.push(...evalConstraint(c, dataDS, shapesDS, focusNode, v, values, propCtx));
-	}
-	else {
+	let fprops = null;
+	const pathPresent = (pathTerm) => {
+		if (!isSimplePathTerm(shapesDS, pathTerm)) return true;
+		if (!fprops) fprops = dataDS.propsOf(focusNode);
+		return fprops.has(termKey(pathTerm));
+	};
+	if (isPropertyShape) {
+		for (const pathTerm of pathTerms) {
+			const present = pathPresent(pathTerm);
+			if (!present && shapeInfo.vacuousOnEmpty) continue;
+			const values = present ? resolvePath(dataDS, shapesDS, focusNode, pathTerm) : FROZEN_EMPTY;
+			const propCtx = {
+				...ctx,
+				path: pathTerm
+			};
+			for (const c of constraints) if (PROPERTY_LEVEL_COMPONENTS.has(c.component)) violations.push(...evalConstraint(c, dataDS, shapesDS, focusNode, focusNode, values, propCtx));
+			else for (const v of values) violations.push(...evalConstraint(c, dataDS, shapesDS, focusNode, v, values, propCtx));
+		}
+		ctx.conforms?.set(key, violations.length === 0);
+	} else {
 		for (const c of constraints) {
 			if (NODE_LEVEL_SKIPPED_COMPONENTS.has(c.component)) continue;
 			violations.push(...evalConstraint(c, dataDS, shapesDS, focusNode, focusNode, [focusNode], ctx));
 		}
 		for (const propShape of opts.nodeLevelOnly ? [] : shapeInfo.propertyShapes) {
-			const { constraints: propConstraints, deactivated: propDeactivated, pathTerms: propPathTerms } = getShapeInfo(shapesDS, propShape, parentCtx.shapeCache);
-			if (propDeactivated) continue;
+			const propInfo = getShapeInfo(shapesDS, propShape, parentCtx.shapeCache);
+			const { constraints: propConstraints, deactivated: propDeactivated, pathTerms: propPathTerms } = propInfo;
+			if (propDeactivated) {
+				ctx.conforms?.set(`${termKey(propShape)}|${termKey(focusNode)}`, true);
+				continue;
+			}
+			const vBefore = violations.length;
 			for (const pathTerm of propPathTerms) {
-				const values = resolvePath(dataDS, shapesDS, focusNode, pathTerm);
+				const present = pathPresent(pathTerm);
+				if (!present && propInfo.vacuousOnEmpty) continue;
+				const values = present ? resolvePath(dataDS, shapesDS, focusNode, pathTerm) : FROZEN_EMPTY;
 				const propCtx = {
 					...ctx,
 					shapeTerm: propShape,
@@ -6163,18 +6748,22 @@ function validateNodeAgainstShape(dataDS, shapesDS, shapeTerm, focusNode, parent
 				for (const c of propConstraints) if (PROPERTY_LEVEL_COMPONENTS.has(c.component)) violations.push(...evalConstraint(c, dataDS, shapesDS, focusNode, focusNode, values, propCtx));
 				else for (const v of values) violations.push(...evalConstraint(c, dataDS, shapesDS, focusNode, v, values, propCtx));
 			}
+			ctx.conforms?.set(`${termKey(propShape)}|${termKey(focusNode)}`, violations.length === vBefore);
 		}
 	}
 	parentCtx.visited.delete(key);
 	return violations;
 }
-/** Split mixed quads into shape/data datasets, mirroring validate(). */
+/** Split mixed quads into shape/data datasets, mirroring validate().
+*  `text` sugar: { text } parses MD-LD source when no explicit quad source
+*  (quads/shapes/data) is given — evaluate({ text }) is the one-call form. */
 function resolveDatasets(input) {
-	const options = Array.isArray(input) ? { quads: input } : input;
-	if (options.quads) {
+	const options = Array.isArray(input) ? { quads: input } : input || {};
+	const quads = options.quads ?? (typeof options.text === "string" && !options.shapes && !options.data ? parse({ text: options.text }).quads : void 0);
+	if (quads) {
 		const detector = options.classify ? null : createShapeDetector();
 		const sq = [], dq = [];
-		for (const q of options.quads) ((options.classify ? options.classify(q) : detector.classify(q)) ? sq : dq).push(q);
+		for (const q of quads) ((options.classify ? options.classify(q) : detector.classify(q)) ? sq : dq).push(q);
 		return {
 			shapesDS: new Store(sq),
 			dataDS: new Store(dq)
@@ -6209,48 +6798,10 @@ function localName(iri) {
 	const i = Math.max(iri.lastIndexOf("#"), iri.lastIndexOf("/"), iri.lastIndexOf(":"));
 	return i >= 0 ? iri.slice(i + 1) : iri;
 }
-var NUMERIC_LOCALNAMES = /* @__PURE__ */ new Set([
-	"integer",
-	"int",
-	"long",
-	"short",
-	"byte",
-	"nonNegativeInteger",
-	"nonPositiveInteger",
-	"positiveInteger",
-	"negativeInteger",
-	"unsignedInt",
-	"unsignedLong",
-	"unsignedShort",
-	"unsignedByte",
-	"decimal",
-	"float",
-	"double"
-]);
-var DATE_LOCALNAMES = /* @__PURE__ */ new Set([
-	"date",
-	"dateTime",
-	"dateTimeStamp",
-	"time",
-	"gYear",
-	"gYearMonth",
-	"gMonth",
-	"gMonthDay",
-	"gDay"
-]);
 /** Cast an RDF literal to a native JS value based on its datatype. */
 function castLiteral(term) {
-	const local = term.datatype ? localName(term.datatype.value) : "";
-	if (local === "boolean") return term.value === "true" || term.value === "1";
-	if (NUMERIC_LOCALNAMES.has(local)) {
-		const n = Number(term.value);
-		return isNaN(n) ? term.value : n;
-	}
-	if (DATE_LOCALNAMES.has(local)) {
-		const d = new Date(term.value);
-		return isNaN(d.getTime()) ? term.value : d;
-	}
-	return term.value;
+	const def = term.datatype ? DATATYPES[term.datatype.value] : null;
+	return def?.cast ? def.cast(term.value) : term.value;
 }
 /** Shorten an IRI to prefix:local for POJO output when a context prefix matches; full IRI otherwise. */
 function shortenDataIRI(iri, prefixes) {
@@ -6371,25 +6922,30 @@ function projectTerm(dataDS, shapesDS, term, nodeShape, shapeCache, stack, maxDe
 	}
 	if (isListHead(dataDS, term)) try {
 		return readList(dataDS, term).map((m) => projectTerm(dataDS, shapesDS, m, null, shapeCache, stack, maxDepth, options));
-	} catch { }
+	} catch {}
 	return termToPOJO(term, options?.prefixes);
 }
 function pojoForNode(dataDS, shapesDS, shapeTerm, focusNode, shapeCache, stack, maxDepth, options) {
 	const obj = {};
 	const pending = /* @__PURE__ */ new Map();
+	let fprops = null;
+	const pathPresent = (pathTerm) => {
+		if (!isSimplePathTerm(shapesDS, pathTerm)) return true;
+		if (!fprops) fprops = dataDS.propsOf(focusNode);
+		return fprops.has(termKey(pathTerm));
+	};
 	for (const entry of projectionPlanFor(shapesDS, shapeTerm, shapeCache)) {
 		if (entry.gated) {
-			const gate = {
+			const gk = `${termKey(entry.shape)}|${termKey(focusNode)}`;
+			const ok = options?.conforms?.get(gk);
+			if (ok === void 0 ? validateNodeAgainstShape(dataDS, shapesDS, entry.shape, focusNode, {
 				visited: /* @__PURE__ */ new Set(),
-				shapeCache,
-				jsCache: /* @__PURE__ */ new Map(),
-				allowJS: options?.allowJS === true
-			};
-			if (validateNodeAgainstShape(dataDS, shapesDS, entry.shape, focusNode, gate).length > 0) continue;
+				shapeCache
+			}).length > 0 : !ok) continue;
 		}
 		for (const pathTerm of entry.pathTerms) {
 			const key = entry.name || pathKey(pathTerm);
-			const values = resolvePath(dataDS, shapesDS, focusNode, pathTerm);
+			const values = pathPresent(pathTerm) ? resolvePath(dataDS, shapesDS, focusNode, pathTerm) : FROZEN_EMPTY;
 			if (values.length === 0) continue;
 			if (!pending.has(key)) pending.set(key, []);
 			const bucket = pending.get(key);
@@ -6405,6 +6961,34 @@ function pojoForNode(dataDS, shapesDS, shapeTerm, focusNode, shapeCache, stack, 
 		obj[key] = options.arrays || vals.length > 1 ? vals : vals[0];
 	}
 	return obj;
+}
+var escHTML = (s) => String(s).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+function recordValueHTML(v) {
+	if (v === null || v === void 0 || v === "") return "<i>—</i>";
+	if (typeof v === "boolean") return v ? "true" : "false";
+	if (typeof v === "number" || typeof v === "bigint") return String(v);
+	if (v instanceof Date) {
+		if (isNaN(v)) return "<i>invalid date</i>";
+		const iso = v.toISOString();
+		const txt = !(v % 864e5) ? v.toLocaleDateString(void 0, {
+			dateStyle: "medium",
+			timeZone: "UTC"
+		}) : v.toLocaleString(void 0, {
+			dateStyle: "medium",
+			timeStyle: "short"
+		});
+		return `<time datetime="${escHTML(iso)}">${escHTML(txt)}</time>`;
+	}
+	if (Array.isArray(v)) return v.length ? `<ul>${v.map((x) => `<li>${recordValueHTML(x)}</li>`).join("")}</ul>` : "<i>empty</i>";
+	if (typeof v === "object") {
+		const rows = Object.entries(v);
+		return rows.length ? `<table><tbody>${rows.map(([k, x]) => `<tr><th scope="row">${escHTML(k)}</th><td>${recordValueHTML(x)}</td></tr>`).join("")}</tbody></table>` : "<i>empty</i>";
+	}
+	return escHTML(v);
+}
+/** Render one evaluate()/extract() POJO record as a semantic HTML table (no CSS). */
+function recordTable(pojo) {
+	return `<table><tbody>${Object.entries(pojo || {}).map(([k, v]) => `<tr><th scope="row">${escHTML(k)}</th><td>${recordValueHTML(v)}</td></tr>`).join("")}</tbody></table>`;
 }
 function quadKey(q) {
 	return `${termKey(q.subject)}|${termKey(q.predicate)}|${termKey(q.object)}|${termKey(q.graph)}`;
@@ -6445,7 +7029,7 @@ function extractGraph(input, shapeIRI, options = {}) {
 		let cur = head;
 		while (cur && !termEquals(cur, RDF_NIL) && !seen.has(termKey(cur))) {
 			seen.add(termKey(cur));
-			for (const q of dataDS.match(cur, null, null)) if (termEquals(q.predicate, RDF_FIRST) || termEquals(q.predicate, RDF_REST)) emit(q);
+			for (const q of dataDS.matchArr(cur, null, null)) if (termEquals(q.predicate, RDF_FIRST) || termEquals(q.predicate, RDF_REST)) emit(q);
 			const f = valuesOf(dataDS, cur, RDF_FIRST);
 			const r = valuesOf(dataDS, cur, RDF_REST);
 			if (f.length === 1) members.push(f[0]);
@@ -6474,7 +7058,7 @@ function extractGraph(input, shapeIRI, options = {}) {
 			if (allowed) for (const k of pathPredicates(shapesDS, pathTerm)) allowed.add(k);
 			for (const v of resolvePath(dataDS, shapesDS, node, pathTerm)) if (entry.nested && (isNamedNode(v) || isBlankNode(v))) childShapes.set(termKey(v), entry.nested);
 		}
-		for (const q of dataDS.match(node, null, null)) {
+		for (const q of dataDS.matchArr(node, null, null)) {
 			const isType = termEquals(q.predicate, RDF_TYPE);
 			if (allowed && !isType && !allowed.has(termKey(q.predicate)) && !childShapes.has(termKey(q.object))) continue;
 			emit(q);
@@ -6499,7 +7083,7 @@ function extractGraph(input, shapeIRI, options = {}) {
 * lists become arrays. Single-target shapes return one object; multiple
 * targets return an array.
 *
-* @param {Quad[]|{quads?:Quad[], shapes?:Quad[], data?:Quad[]}} input
+* @param {Quad[]|{quads?:Quad[], shapes?:Quad[], data?:Quad[], text?:string}} input
 * @param {string} [shapeIRI]  NodeShape IRI (defaults to first non-deactivated shape)
 * @param {Object} [options]   { arrays?: boolean (always emit arrays), maxDepth?: number,
 *                               byNode?: boolean (return {focusValue: pojo} instead of pojo(s)) }
@@ -6540,21 +7124,21 @@ var EVAL_NODE_LEVEL_SKIP = [
 * @param {Array}  [options.quads]   - All quads (auto-classified)
 * @param {Array}  [options.shapes]  - Shape quads only
 * @param {Array}  [options.data]    - Data quads only
+* @param {string} [options.text]    - MD-LD source; parsed when no quad source is given
 * @param {string} [options.shape]   - Restrict to one shape IRI
-* @param {boolean}[options.allowJS] - Opt-in sh:js execution (default false)
 * @param {Object} [options.context] - Prefix context for messages/keys
 * @param {boolean}[options.byNode]  - Key records by focus IRI (default true)
 * @param {number} [options.maxDepth] - Projection recursion cap (default 32)
-* @returns {{ conforms: boolean, violations: Array, records: Object }}
+* @returns {{ conforms: boolean, violations: Array, records: Object, illTyped: Array }}
 */
 function evaluate(options = {}) {
 	const { shapesDS, dataDS } = resolveDatasets(options);
+	const illTyped = [...checkLiterals(dataDS), ...checkLiterals(shapesDS)];
 	const prefixes = buildPrefixes(options.context);
-	const allowJS = options.allowJS === true;
 	const byNode = options.byNode !== false;
 	const maxDepth = options.maxDepth ?? 32;
 	const shapeCache = /* @__PURE__ */ new Map();
-	const jsCache = /* @__PURE__ */ new Map();
+	const conforms = /* @__PURE__ */ new Map();
 	let shapeTerms = findShapes(shapesDS).map((k) => getShapeTerm(shapesDS, k)).filter(Boolean);
 	if (options.shape) {
 		const wanted = resolveShapeTerm(shapesDS, options.shape);
@@ -6571,22 +7155,20 @@ function evaluate(options = {}) {
 			visited: /* @__PURE__ */ new Set(),
 			shapeTerm,
 			shapeCache,
-			jsCache,
-			allowJS,
-			prefixes
+			prefixes,
+			conforms
 		};
 		for (const focusNode of targets) allViolations.push(...validateNodeAgainstShape(dataDS, shapesDS, shapeTerm, focusNode, vctx));
 		const kept = !getShapeInfo(shapesDS, shapeTerm, shapeCache).constraints.some((c) => !EVAL_NODE_LEVEL_SKIP.includes(c.component)) ? targets : targets.filter((t) => validateNodeAgainstShape(dataDS, shapesDS, shapeTerm, t, {
 			visited: /* @__PURE__ */ new Set(),
 			shapeCache,
-			jsCache,
-			allowJS,
-			prefixes
+			prefixes,
+			conforms
 		}, { nodeLevelOnly: true }).length === 0);
 		const pojoOptions = {
 			...options,
 			prefixes,
-			allowJS
+			conforms
 		};
 		const pojos = kept.map((t) => pojoForNode(dataDS, shapesDS, shapeTerm, t, shapeCache, /* @__PURE__ */ new Set(), maxDepth, pojoOptions));
 		if (byNode) {
@@ -6609,7 +7191,8 @@ function evaluate(options = {}) {
 	return {
 		conforms: uniqueViolations.length === 0,
 		violations: uniqueViolations,
-		records
+		records,
+		illTyped
 	};
 }
 /**
@@ -6619,14 +7202,16 @@ function evaluate(options = {}) {
 * @param {Array}  [options.quads]   - All quads (auto-classified into shapes + data)
 * @param {Array}  [options.shapes]  - Shape quads only
 * @param {Array}  [options.data]    - Data quads only
+* @param {string} [options.text]    - MD-LD source; parsed when no quad source is given
 * @param {Function} [options.classify] - Custom quad classifier
-* @returns {{ conforms: boolean, results: Array }}
+* @returns {{ conforms: boolean, results: Array, illTyped: Array }}
 */
 function validate(options) {
 	const report = evaluate(options);
 	return {
 		conforms: report.conforms,
-		results: report.violations
+		results: report.violations,
+		illTyped: report.illTyped
 	};
 }
 /**
@@ -6643,7 +7228,6 @@ var Validator = class {
 		return validate({
 			shapes: this.#shapeQuads,
 			data: dataQuads,
-			allowJS: this.#options.allowJS,
 			context: this.#options.context
 		});
 	}
@@ -6664,4 +7248,4 @@ function updateValue({ text, quad, value, origin }) {
 	if (!location || !location.valueRange) return text;
 	return text.substring(0, location.valueRange.start) + value + text.substring(location.valueRange.end);
 }
-export { DEFAULT_CONTEXT, DataFactory, MdldEditor, graph_default as QuadGraph, SUPPORTED_VOCABULARY, Store, Validator, createShapeDetector, deconstruct, evaluate, expandIRI, extract, extractGraph, generate, generateNode, hash, highlight, isSupportedTerm, locate, merge, parse, parseSemanticBlock, render, shortenIRI, updateValue, validate };
+export { DATATYPES, DEFAULT_CONTEXT, DataFactory, MdldEditor, graph_default as QuadGraph, SUPPORTED_VOCABULARY, Store, Validator, checkLiterals, clearHighlights, createShapeDetector, deconstruct, evaluate, expandIRI, extract, extractGraph, generate, generateNode, hash, highlightElement, highlightTokens, isSupportedTerm, locate, merge, parse, parseSemanticBlock, recordTable, render, shortenIRI, updateValue, validate };
