@@ -202,6 +202,21 @@ function hash(str) {
 	for (let i = 0; i < str.length; i++) h = (h << 5) + h + str.charCodeAt(i);
 	return Math.abs(h).toString(16).slice(0, 12);
 }
+function getColorHash(iri = "") {
+	iri = iri || "";
+	let h = 0x811c9dc5;
+	for (let i = 0; i < iri.length; i++) h = Math.imul(h ^ iri.charCodeAt(i), 16777619);
+	h >>>= 0;
+	const hue = ((65 + h % 270) % 360).toFixed(1);
+	const l = 56 + (h >>> 8) % 9;
+	const c = 48 + (h >>> 16) % 17;
+	const at = (dl = 0) => `lch(${(l - dl).toFixed(1)}% ${c.toFixed(1)} ${hue})`;
+	return {
+		h,
+		lch: at(),
+		at
+	};
+}
 var iriCache$1 = /* @__PURE__ */ new Map();
 var ctxSigCache = /* @__PURE__ */ new WeakMap();
 function ctxSignature(ctx) {
@@ -2310,7 +2325,7 @@ function buildDeterministicMDLD(subjectGroups, context, primarySubjectIRI = null
 		const labelQuad = labelEntry?.quad || null;
 		if (hasLabel && (!labelQuad || !renderedQuads.has(labelQuad))) annotations += (annotations ? " " : "") + generateLabelAnnotation(labelEntry, context);
 		const annotationStr = annotations ? " " + annotations : "";
-		textParts.push(`## ${displayName} {=${shortSubject}${annotationStr}}\n`);
+		textParts.push(`\n## ${displayName} {=${shortSubject}${annotationStr}}\n`);
 		types.forEach((t) => renderedQuads.add(t));
 		if (labelQuad) renderedQuads.add(labelQuad);
 		const headingLabelKey = labelEntry?.key || null;
@@ -3204,645 +3219,6 @@ function extractAttr(tag, name) {
 function unescapeHtml(s) {
 	return String(s).replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&#39;/g, "'");
 }
-// src/highlight.js
-/**
-* MD-LD Syntax Highlighter
-* 
-* A performant, token-based syntax highlighter for MD-LD (Markdown Linked Data).
-* Uses simple string operations rather than complex grammars for reliability
-* and maintainability.
-* 
-* Features:
-* - Token-based parsing with string operations
-* - Markdown formatting support with semantic distinction
-* - Lookahead detection for legal value carriers
-* - Orange semantic markers vs default markdown spans
-* - Annotation, value carrier, and heading highlighting
-*/
-var TOKEN_COLORS = {
-	text: "currentColor",
-	marker: "var(--mdld-hl-marker, #f97316)",
-	retraction: "var(--mdld-hl-retraction, #dc2626)",
-	value: "var(--mdld-hl-value, #eab308)",
-	annotation: "var(--mdld-hl-annotation, #4b5563)"
-};
-var tint = (color, pct) => `color-mix(in srgb, ${color} ${pct}%, transparent)`;
-var MARKDOWN_DELIMITERS = [
-	{
-		delimiter: "**",
-		style: "bold"
-	},
-	{
-		delimiter: "__",
-		style: "bold"
-	},
-	{
-		delimiter: "*",
-		style: "italic"
-	},
-	{
-		delimiter: "_",
-		style: "italic"
-	},
-	{
-		delimiter: "`",
-		style: "code"
-	}
-];
-var ANNOTATION_MARKERS = [
-	{
-		marker: "^^",
-		length: 2
-	},
-	{
-		marker: "?",
-		length: 1
-	},
-	{
-		marker: "!",
-		length: 1
-	},
-	{
-		marker: "@",
-		length: 1
-	},
-	{
-		marker: ".",
-		length: 1
-	}
-];
-function hasFollowingAnnotation(code, endPos) {
-	let i = endPos;
-	while (i < code.length && code[i] !== "\n" && code[i] !== "\r") {
-		if (code[i] === "{") return true;
-		i++;
-	}
-	return false;
-}
-function isLineStartOrAfterSpace(code, i) {
-	const prevChar = i > 0 ? code[i - 1] : "\n";
-	return prevChar === "\n" || prevChar === "\r" || prevChar === " " || prevChar === "	";
-}
-var colorCache = /* @__PURE__ */ new Map();
-function hashIRI(iri) {
-	let hash = 0;
-	for (let i = 0; i < iri.length; i++) {
-		const char = iri.charCodeAt(i);
-		hash = (hash << 5) - hash + char;
-		hash = hash & hash;
-	}
-	return Math.abs(hash);
-}
-function getIRIColor(iri) {
-	if (colorCache.has(iri)) return colorCache.get(iri);
-	const hash = hashIRI(iri);
-	const color = `hsl(${hash % 24 * 15}, ${15 + hash % 3 * 5}%, calc(${45 + hash % 3 * 5}% + var(--mdld-hl-lift, 0%)))`;
-	colorCache.set(iri, color);
-	return color;
-}
-function extractPrefixes(code) {
-	const prefixes = /* @__PURE__ */ new Map();
-	for (const line of code.split("\n")) {
-		const decl = detectPrefix(line);
-		if (!decl) continue;
-		let iri = decl.iri;
-		if (iri.includes(":")) {
-			const colonIndex = iri.indexOf(":");
-			if (colonIndex > 0) {
-				const refPrefix = iri.slice(0, colonIndex);
-				const refSuffix = iri.slice(colonIndex + 1);
-				if (prefixes.has(refPrefix)) iri = prefixes.get(refPrefix) + refSuffix;
-			}
-		}
-		prefixes.set(decl.prefix, iri);
-	}
-	for (const [key, iri] of Object.entries(DEFAULT_CONTEXT)) if (key !== "@vocab") prefixes.set(key, iri);
-	return prefixes;
-}
-function nextIndexes(code, char) {
-	const indexes = new Int32Array(code.length);
-	let next = -1;
-	for (let i = code.length - 1; i >= 0; i--) {
-		if (code[i] === char) next = i;
-		indexes[i] = next;
-	}
-	return indexes;
-}
-function tokenizeTerm(part, start, isRetracted, prefixes, tokens) {
-	if (!part) return;
-	const colonIndex = part.indexOf(":");
-	if (colonIndex > 0) {
-		const prefix = part.slice(0, colonIndex);
-		const local = part.slice(colonIndex + 1);
-		if (prefixes.has(prefix)) {
-			const prefixIRI = prefixes.get(prefix);
-			const fullIRI = prefixIRI + local;
-			tokens.push({
-				start,
-				end: start + prefix.length,
-				color: getIRIColor(prefixIRI)
-			});
-			tokens.push({
-				start: start + prefix.length,
-				end: start + prefix.length + 1,
-				color: TOKEN_COLORS.marker
-			});
-			if (local) tokens.push({
-				start: start + prefix.length + 1,
-				end: start + part.length,
-				color: getIRIColor(fullIRI)
-			});
-			return;
-		}
-	}
-	if (part.startsWith("http:") || part.startsWith("https:") || part.startsWith("tag:") || part.startsWith("urn:")) {
-		tokens.push({
-			start,
-			end: start + part.length,
-			color: getIRIColor(part)
-		});
-		return;
-	}
-	tokens.push({
-		start,
-		end: start + part.length,
-		color: isRetracted ? TOKEN_COLORS.retraction : TOKEN_COLORS.text
-	});
-}
-function tokenizeAnnotationRange(code, start, end, prefixes, tokens) {
-	const content = code.slice(start, end);
-	const tokenPattern = /\S+/g;
-	let nextTermIsRetracted = false;
-	let match;
-	while ((match = tokenPattern.exec(content)) !== null) {
-		const part = match[0];
-		const offset = start + match.index;
-		if (part.startsWith("=") || part.startsWith("+")) {
-			tokens.push({
-				start: offset,
-				end: offset + 1,
-				color: TOKEN_COLORS.marker
-			});
-			tokenizeTerm(part.slice(1), offset + 1, false, prefixes, tokens);
-			continue;
-		}
-		if (part === "-") {
-			nextTermIsRetracted = true;
-			tokens.push({
-				start: offset,
-				end: offset + 1,
-				color: TOKEN_COLORS.retraction
-			});
-			continue;
-		}
-		if (part.startsWith("-") && part.length > 1) {
-			tokens.push({
-				start: offset,
-				end: offset + part.length,
-				color: TOKEN_COLORS.retraction
-			});
-			continue;
-		}
-		const isRetracted = nextTermIsRetracted;
-		nextTermIsRetracted = false;
-		const markerInfo = ANNOTATION_MARKERS.find((m) => part.startsWith(m.marker));
-		if (markerInfo) {
-			tokens.push({
-				start: offset,
-				end: offset + markerInfo.length,
-				color: isRetracted ? TOKEN_COLORS.retraction : TOKEN_COLORS.marker
-			});
-			tokenizeTerm(part.slice(markerInfo.length), offset + markerInfo.length, isRetracted, prefixes, tokens);
-			continue;
-		}
-		tokenizeTerm(part, offset, isRetracted, prefixes, tokens);
-	}
-}
-function tokenizeAnnotationBlocks(code, start, end, prefixes, tokens) {
-	let i = start;
-	while (i < end) {
-		if (code[i] === "{") {
-			const close = code.indexOf("}", i + 1);
-			if (close !== -1 && close < end) {
-				tokens.push({
-					start: i,
-					end: i + 1,
-					color: TOKEN_COLORS.annotation
-				});
-				tokenizeAnnotationRange(code, i + 1, close, prefixes, tokens);
-				tokens.push({
-					start: close,
-					end: close + 1,
-					color: TOKEN_COLORS.annotation
-				});
-				i = close + 1;
-				continue;
-			}
-		}
-		i++;
-	}
-}
-function highlightTokens(code) {
-	const tokens = [];
-	if (!code) return tokens;
-	const prefixes = extractPrefixes(code);
-	const nextBracket = nextIndexes(code, "]");
-	const nextBrace = nextIndexes(code, "}");
-	const nextAngle = nextIndexes(code, ">");
-	let i = 0;
-	while (i < code.length) {
-		const char = code[i];
-		if (char === "{") {
-			const endIdx = i + 1 < code.length ? nextBrace[i + 1] : -1;
-			if (endIdx !== -1) {
-				tokens.push({
-					start: i,
-					end: i + 1,
-					color: TOKEN_COLORS.annotation
-				});
-				tokenizeAnnotationRange(code, i + 1, endIdx, prefixes, tokens);
-				tokens.push({
-					start: endIdx,
-					end: endIdx + 1,
-					color: TOKEN_COLORS.annotation
-				});
-				i = endIdx + 1;
-				continue;
-			}
-		}
-		if (char === "[") {
-			const endBracket = i + 1 < code.length ? nextBracket[i + 1] : -1;
-			if (endBracket !== -1) {
-				const prefixName = code.slice(i + 1, endBracket);
-				let j = endBracket + 1;
-				while (j < code.length && /\s/.test(code[j])) j++;
-				if (j < code.length && code[j] === "<") {
-					const iriEnd = j + 1 < code.length ? nextAngle[j + 1] : -1;
-					if (iriEnd !== -1) {
-						const iriContent = code.slice(j + 1, iriEnd);
-						const prefixColor = prefixes.has(prefixName) ? getIRIColor(prefixes.get(prefixName)) : TOKEN_COLORS.text;
-						tokens.push({
-							start: i,
-							end: i + 1,
-							color: TOKEN_COLORS.annotation
-						});
-						if (prefixName) tokens.push({
-							start: i + 1,
-							end: endBracket,
-							color: prefixColor
-						});
-						tokens.push({
-							start: endBracket,
-							end: endBracket + 1,
-							color: TOKEN_COLORS.annotation
-						});
-						if (iriContent) tokens.push({
-							start: j + 1,
-							end: iriEnd,
-							color: TOKEN_COLORS.text
-						});
-						i = iriEnd + 1;
-						continue;
-					}
-				}
-				const bracketColor = hasFollowingAnnotation(code, endBracket + 1) ? TOKEN_COLORS.marker : TOKEN_COLORS.value;
-				const background = tint(bracketColor, 8);
-				tokens.push({
-					start: i,
-					end: i + 1,
-					color: bracketColor
-				});
-				if (endBracket > i + 1) tokens.push({
-					start: i + 1,
-					end: endBracket,
-					background
-				});
-				tokens.push({
-					start: endBracket,
-					end: endBracket + 1,
-					color: bracketColor
-				});
-				i = endBracket + 1;
-				continue;
-			}
-		}
-		if (char === "*" || char === "_" || char === "`") {
-			const format = MARKDOWN_DELIMITERS.find((f) => code.startsWith(f.delimiter, i));
-			if (format) {
-				const contentStart = i + format.delimiter.length;
-				const endPos = code.indexOf(format.delimiter, contentStart);
-				if (endPos !== -1) {
-					const hasAnnotation = hasFollowingAnnotation(code, endPos + format.delimiter.length);
-					const emphasis = format.style === "bold" ? { bold: true } : format.style === "italic" ? { italic: true } : { background: tint("currentColor", 18) };
-					if (hasAnnotation) {
-						tokens.push({
-							start: i,
-							end: i + format.delimiter.length,
-							color: TOKEN_COLORS.marker,
-							...emphasis
-						});
-						tokens.push({
-							start: endPos,
-							end: endPos + format.delimiter.length,
-							color: TOKEN_COLORS.marker,
-							...emphasis
-						});
-					}
-					if (endPos > contentStart) tokens.push({
-						start: contentStart,
-						end: endPos,
-						...emphasis
-					});
-					i = endPos + format.delimiter.length;
-					continue;
-				}
-			}
-		}
-		if (char === "#") {
-			let hashCount = 0;
-			let j = i;
-			while (j < code.length && code[j] === "#") {
-				hashCount++;
-				j++;
-			}
-			if (hashCount <= 6 && (j >= code.length || code[j] === " " || code[j] === "	")) {
-				const lineEnd = code.indexOf("\n", j);
-				const endIdx = lineEnd === -1 ? code.length : lineEnd;
-				const headingText = code.slice(j, endIdx);
-				const hasAnnotation = headingText.includes("{") && headingText.includes("}");
-				tokens.push({
-					start: i,
-					end: endIdx,
-					bold: true,
-					background: tint(TOKEN_COLORS.marker, 8)
-				});
-				if (hasAnnotation) tokens.push({
-					start: i,
-					end: j,
-					color: TOKEN_COLORS.marker,
-					bold: true
-				});
-				tokenizeAnnotationBlocks(code, j, endIdx, prefixes, tokens);
-				i = endIdx;
-				continue;
-			}
-		}
-		if ((char === "-" || char === "*" || char === ">") && isLineStartOrAfterSpace(code, i) && code[i + 1] === " ") {
-			if (hasFollowingAnnotation(code, i + 2)) tokens.push({
-				start: i,
-				end: i + 1,
-				color: TOKEN_COLORS.marker
-			});
-			i++;
-			continue;
-		}
-		i++;
-	}
-	return tokens;
-}
-var EditorBase = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
-var EDITOR_CSS = `mdld-editor{display:block;position:relative;height:320px;min-height:120px;box-sizing:border-box;padding:12px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;tab-size:2;color:var(--mdld-text,inherit);caret-color:var(--mdld-caret,currentColor);white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;outline:none;cursor:text;user-select:text;-webkit-user-select:text}
-mdld-editor[data-empty]::before{content:attr(placeholder);color:var(--mdld-placeholder,#666);pointer-events:none;user-select:none}
-mdld-editor:focus[data-empty]::before{content:none}
-mdld-editor[readonly]{cursor:default}
-/* Highlight theme vars — light values are the TOKEN_COLORS fallbacks; these
-   selectors retune them. Inherited into ::highlight() ranges, so they work for
-   mdld-editor and highlightElement() targets alike. Set data-mdld-theme on the
-   editor or any ancestor for per-surface themes (e.g. a permanently dark page). */
-.dark,[data-mdld-theme="dark"]{--mdld-hl-marker:#fb923c;--mdld-hl-retraction:#f87171;--mdld-hl-value:#facc15;--mdld-hl-annotation:#9ca3af;--mdld-hl-lift:18%}
-[data-mdld-theme="light"]{--mdld-hl-marker:#f97316;--mdld-hl-retraction:#dc2626;--mdld-hl-value:#eab308;--mdld-hl-annotation:#4b5563;--mdld-hl-lift:0%}`;
-var editorStyleElement = null;
-var installedHighlightRules = /* @__PURE__ */ new Set();
-function installEditorStyle() {
-	if (editorStyleElement || typeof document === "undefined") return;
-	editorStyleElement = document.createElement("style");
-	editorStyleElement.setAttribute("data-mdld-editor", "");
-	editorStyleElement.textContent = EDITOR_CSS;
-	document.head.appendChild(editorStyleElement);
-}
-function ensureHighlightRule(name, token) {
-	if (!editorStyleElement?.sheet || installedHighlightRules.has(name)) return;
-	const declarations = [];
-	if (token.color) declarations.push(`color:${token.color}`);
-	if (token.background) declarations.push(`background-color:${token.background}`);
-	if (token.bold) declarations.push("text-shadow:0.4px 0 0 currentColor,-0.4px 0 0 currentColor");
-	if (token.italic) declarations.push("text-decoration:underline;text-underline-offset:2px");
-	if (!declarations.length) return;
-	try {
-		editorStyleElement.sheet.insertRule(`::highlight(${name}){${declarations.join(";")}}`, editorStyleElement.sheet.cssRules.length);
-		installedHighlightRules.add(name);
-	} catch {}
-}
-function collectTextSpans(root) {
-	const spans = [];
-	let offset = 0;
-	const visit = (node) => {
-		if (node.nodeType === 3) {
-			const length = (node.nodeValue || "").length;
-			if (length) {
-				spans.push({
-					node,
-					start: offset,
-					end: offset + length
-				});
-				offset += length;
-			}
-			return;
-		}
-		for (const child of node.childNodes) visit(child);
-	};
-	visit(root);
-	return spans;
-}
-function locateSpan(spans, pos) {
-	if (!spans.length) return null;
-	if (pos <= 0) return {
-		node: spans[0].node,
-		offset: 0
-	};
-	const last = spans[spans.length - 1];
-	if (pos >= last.end) return {
-		node: last.node,
-		offset: last.node.nodeValue.length
-	};
-	let lo = 0;
-	let hi = spans.length - 1;
-	while (lo < hi) {
-		const mid = lo + hi >> 1;
-		if (spans[mid].end > pos) hi = mid;
-		else lo = mid + 1;
-	}
-	const span = spans[lo];
-	return {
-		node: span.node,
-		offset: pos - span.start
-	};
-}
-function makeRange(from, to) {
-	if (typeof StaticRange !== "undefined") return new StaticRange({
-		startContainer: from.node,
-		startOffset: from.offset,
-		endContainer: to.node,
-		endOffset: to.offset
-	});
-	const range = document.createRange();
-	range.setStart(from.node, from.offset);
-	range.setEnd(to.node, to.offset);
-	return range;
-}
-var highlightRoots = /* @__PURE__ */ new Map();
-var signatureTokens = /* @__PURE__ */ new Map();
-var signatureNames = /* @__PURE__ */ new Map();
-var signatureHighlights = /* @__PURE__ */ new Map();
-var highlightNameSeq = 0;
-var rebuildScheduled = false;
-function tokenKey(token) {
-	return `${token.color ?? ""}|${token.background ?? ""}|${!!token.bold}|${!!token.italic}`;
-}
-function rebuildHighlights() {
-	rebuildScheduled = false;
-	if (typeof CSS === "undefined" || typeof Highlight === "undefined" || !CSS.highlights) return;
-	installEditorStyle();
-	for (const highlight of signatureHighlights.values()) highlight.clear();
-	const rangesByKey = /* @__PURE__ */ new Map();
-	for (const [root, code] of highlightRoots) {
-		if (!root.isConnected) {
-			highlightRoots.delete(root);
-			continue;
-		}
-		const spans = collectTextSpans(root);
-		if (!spans.length) continue;
-		for (const token of highlightTokens(code || "")) {
-			if (token.end <= token.start) continue;
-			const from = locateSpan(spans, token.start);
-			const to = locateSpan(spans, token.end);
-			if (!from || !to) continue;
-			const key = tokenKey(token);
-			if (!signatureTokens.has(key)) signatureTokens.set(key, token);
-			let bucket = rangesByKey.get(key);
-			if (!bucket) rangesByKey.set(key, bucket = []);
-			bucket.push(makeRange(from, to));
-		}
-	}
-	for (const [key, name] of signatureNames) if (!rangesByKey.has(key)) CSS.highlights.delete(name);
-	for (const [key, ranges] of rangesByKey) {
-		let name = signatureNames.get(key);
-		if (!name) {
-			name = `mdld-hl-g${highlightNameSeq++}`;
-			signatureNames.set(key, name);
-			ensureHighlightRule(name, signatureTokens.get(key));
-		}
-		let highlight = signatureHighlights.get(key);
-		if (!highlight) {
-			highlight = new Highlight();
-			signatureHighlights.set(key, highlight);
-		}
-		for (const range of ranges) highlight.add(range);
-		CSS.highlights.set(name, highlight);
-	}
-}
-function scheduleRebuild() {
-	if (rebuildScheduled) return;
-	rebuildScheduled = true;
-	queueMicrotask(rebuildHighlights);
-}
-function paintRoot(root, code) {
-	if (!root || typeof document === "undefined") return;
-	installEditorStyle();
-	highlightRoots.set(root, code ?? "");
-	scheduleRebuild();
-}
-function unpaintRoot(root) {
-	if (highlightRoots.delete(root)) scheduleRebuild();
-}
-function highlightElement(element, code = "") {
-	if (!element || typeof document === "undefined") return;
-	element.textContent = code ?? "";
-	paintRoot(element, element.textContent);
-}
-function clearHighlights(element) {
-	unpaintRoot(element);
-}
-var MdldEditorImpl = class extends EditorBase {
-	static observedAttributes = [
-		"value",
-		"placeholder",
-		"readonly",
-		"height"
-	];
-	constructor() {
-		super();
-		installEditorStyle();
-		this._highlightTimer = 0;
-		this.setAttribute("contenteditable", "plaintext-only");
-		this.setAttribute("spellcheck", "false");
-		if (this.contentEditable !== "plaintext-only") this.setAttribute("contenteditable", "true");
-		this._editableAttr = this.getAttribute("contenteditable");
-		this.addEventListener("input", () => {
-			this._syncEmpty(this.value);
-			this._scheduleHighlights();
-		});
-		this.addEventListener("keydown", (event) => {
-			if (event.key !== "Tab") return;
-			event.preventDefault();
-			document.execCommand("insertText", false, "  ");
-		});
-		this.addEventListener("paste", (event) => this._handlePaste(event));
-		this._applyReadonly();
-		this._syncEmpty(this.value);
-	}
-	connectedCallback() {
-		this._applyHighlights();
-		this._syncEmpty(this.value);
-	}
-	disconnectedCallback() {
-		clearTimeout(this._highlightTimer);
-		this._highlightTimer = 0;
-		unpaintRoot(this);
-	}
-	attributeChangedCallback(name, _, v) {
-		if (name === "value") this.value = v ?? "";
-		else if (name === "readonly") this._applyReadonly();
-		else if (name === "height") this.style.height = /^\d+$/.test(v) ? v + "px" : v || "";
-	}
-	_applyReadonly() {
-		if (this.hasAttribute("readonly")) this.setAttribute("contenteditable", "false");
-		else this.setAttribute("contenteditable", this._editableAttr || "plaintext-only");
-	}
-	_handlePaste(event) {
-		event.preventDefault();
-		const text = ((event.clipboardData || window.clipboardData)?.getData("text/plain") || "").replace(/\r\n?/g, "\n");
-		if (text) document.execCommand("insertText", false, text);
-	}
-	_syncEmpty(code = this.value) {
-		this.toggleAttribute("data-empty", code === "");
-	}
-	_scheduleHighlights() {
-		clearTimeout(this._highlightTimer);
-		this._highlightTimer = setTimeout(() => {
-			this._highlightTimer = 0;
-			this._applyHighlights();
-		}, 30);
-	}
-	_applyHighlights() {
-		paintRoot(this, this.textContent || "");
-	}
-	get value() {
-		return this.textContent ?? "";
-	}
-	set value(v) {
-		const code = v ?? "";
-		this.textContent = code;
-		this._applyHighlights();
-		this._syncEmpty(code);
-	}
-	focus() {
-		super.focus();
-	}
-};
-var IS_EDITOR_BROWSER = typeof customElements !== "undefined" && typeof document !== "undefined";
-if (IS_EDITOR_BROWSER && !customElements.get("mdld-editor")) customElements.define("mdld-editor", MdldEditorImpl);
-var MdldEditor = IS_EDITOR_BROWSER ? MdldEditorImpl : void 0;
 // src/graph.js
 /**
 * <quad-graph> — zero-dependency RDF quad graph renderer (ESM, Canvas2D, ~670 LOC).
@@ -3881,7 +3257,13 @@ var TAU = 6.2832;
 var GOLD = 2.39996;
 var MIN_D2 = 25;
 var MAX_V = 60;
-var Base = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
+var Base$1 = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
+var lch = (iri, dim = 0) => {
+	let h = 0x811c9dc5;
+	for (let i = 0; i < iri.length; i++) h = Math.imul(h ^ iri.charCodeAt(i), 16777619);
+	h >>>= 0;
+	return `lch(${56 + (h >>> 8) % 9 - dim}% ${48 + (h >>> 16) % 17} ${(65 + h % 270) % 360})`;
+};
 var POS_KEY = "qg:positions";
 var POS_MAX = 12e3;
 var VIEW_KEY = "qg:views";
@@ -3947,17 +3329,6 @@ var quadsKey = (quads) => {
 		xr = (xr ^ h) >>> 0;
 	}
 	return sum.toString(36) + "." + xr.toString(36);
-};
-var hash$1 = (s) => {
-	let h = 0x811c9dc5;
-	for (let i = 0; i < s.length; i++) {
-		h ^= s.charCodeAt(i);
-		h = Math.imul(h, 16777619);
-	}
-	h ^= h >>> 15;
-	h = Math.imul(h, 0x85ebca6b);
-	h ^= h >>> 13;
-	return h >>> 0;
 };
 var clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 /** Counting sort of indices 0..keys.length-1 by key → [offsets(K+1), list] */
@@ -4256,7 +3627,7 @@ function seedLayout(n, ls, lt, off, adj, order, x, y, placed, L) {
 		bfs();
 	}
 }
-var CSS$1 = `:host{display:block;position:relative;height:480px;overflow:hidden;color:#eee;touch-action:none;user-select:none;-webkit-user-select:none;background:#1a1a1a}
+var CSS = `:host{display:block;position:relative;height:480px;overflow:hidden;color:#eee;touch-action:none;user-select:none;-webkit-user-select:none;background:#1a1a1a}
 canvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:grab;background:#1a1a1a}
 .hud{position:absolute;left:8px;top:6px;font:11px/1.2 system-ui,sans-serif;opacity:.6;pointer-events:none;display:flex;gap:8px;align-items:center;color:#ccc}
 .bar{width:44px;height:3px;border-radius:2px;background:#444;overflow:hidden}.bar i{display:block;height:100%;width:0;background:#1D9E75}
@@ -4273,7 +3644,7 @@ canvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:gra
 .graphs-item:hover{color:#fff}
 .graphs-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px;flex:1}
 .graphs-hidden{opacity:0.4}`;
-var QuadGraph = class extends Base {
+var QuadGraph = class extends Base$1 {
 	static observedAttributes = [
 		"height",
 		"charge",
@@ -4283,7 +3654,7 @@ var QuadGraph = class extends Base {
 	constructor() {
 		super();
 		const root = this.attachShadow({ mode: "open" });
-		root.innerHTML = `<style>${CSS$1}</style><canvas></canvas><div class="hud"><span></span><div class="bar"><i></i></div></div><div class="tip"></div><div class="graphs"><div class="graphs-header"><span>Graphs</span><span class="graphs-toggle"><svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 3.5 5 6.5 8 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><div class="graphs-list"></div></div>`;
+		root.innerHTML = `<style>${CSS}</style><canvas></canvas><div class="hud"><span></span><div class="bar"><i></i></div></div><div class="tip"></div><div class="graphs"><div class="graphs-header"><span>Graphs</span><span class="graphs-toggle"><svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 3.5 5 6.5 8 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div><div class="graphs-list"></div></div>`;
 		this._cv = root.querySelector("canvas");
 		this._g2 = this._cv.getContext("2d");
 		this._stat = root.querySelector(".hud span");
@@ -4635,9 +4006,10 @@ var QuadGraph = class extends Base {
 		const order = Int32Array.from({ length: n }, (_, i) => i).sort((a, b) => deg[b] - deg[a]);
 		seedLayout(n, LS, LT, off, adj, order, x, y, placed, oL.linkDist);
 		const [pOff, pList] = group(LP, preds.length), [cOff, cList] = group(typ, classes.length);
-		this._pc = preds.map((p) => p === RDF_TYPE$1 ? "hsl(220 8% 55%)" : `hsl(${hash$1(p) % 360} 50% 55%)`);
-		this._fill = classes.map((c, i) => i ? `hsl(${hash$1(c) % 360} 70% 56%)` : "hsl(215 12% 62%)");
-		this._ring = classes.map((c, i) => i ? `hsl(${hash$1(c) % 360} 70% 36%)` : "hsl(215 12% 42%)");
+		const color = this._color || lch;
+		this._pc = preds.map((p) => p === RDF_TYPE$1 ? "hsl(220 8% 55%)" : color(p));
+		this._fill = classes.map((c, i) => i ? color(c) : "hsl(215 12% 62%)");
+		this._ring = classes.map((c, i) => i ? color(c, 20) : "hsl(215 12% 42%)");
 		Object.assign(this, {
 			_ids: ids,
 			_names: names,
@@ -7321,6 +6693,656 @@ var Validator = class {
 		});
 	}
 };
+// src/highlight.js
+/**
+* MD-LD semantic highlighting: an SVG layer beneath (never inside) the text.
+*
+*   semanticSpans(text, { context })  pure: text -> spans
+*   highlight(element, options)       layer for any element holding MD-LD source
+*   highlightElement(element, text)   set the text of a read-only view and highlight it
+*   <mdld-editor>                     plaintext editor with the same layer
+*
+* Span: { start, end, kind, iri?, predicate?, tint?, retract?, block?, level? }
+*   iri        the term's IRI; for annotations and their text, the node described
+*   predicate  on kind 'value': the literal predicate, which colors the fill
+*   block      multiline value or fenced code: one rectangle with a side rail
+*   tint       on text: the IRI coloring its fill (literal predicate, else +object / =subject)
+* Two kinds describe structure: 'heading' (with `level`) and 'scope' (the lines
+* on which `iri` is the current subject).
+*
+* Double-clicking a term or annotated text dispatches a bubbling `mdld-iri`
+* event: detail = { iri, predicate, kind, retract, start, end, text }.
+*/
+var LINE_WIDTH = 1.5;
+var CARRIER = "var(--mdld-carrier,rgba(99,102,241,.13))";
+var TINT = "var(--mdld-value-opacity,.16)";
+var STYLES = {
+	carrier: {
+		fill: "iri",
+		opacity: TINT
+	},
+	value: {
+		fill: "iri",
+		opacity: TINT
+	},
+	block: {
+		fill: "iri",
+		opacity: TINT,
+		line: "rail"
+	},
+	annotation: { fill: "var(--mdld-annotation,rgba(128,128,128,.11))" },
+	subject: { line: "double" },
+	object: { line: "single" },
+	predicate: { line: "dashed" },
+	reverse: { line: "sparse-dotted" },
+	class: { line: "dotted" },
+	literal: { line: "wavy" },
+	datatype: { line: "smile" },
+	language: null,
+	heading: {
+		line: "rule",
+		opacity: .7
+	},
+	scope: {
+		line: "rail",
+		opacity: .55
+	},
+	retract: {
+		line: "strike",
+		color: "var(--mdld-retract,#dc2626)"
+	}
+};
+function getIRIColor(iri = "") {
+	const { h, lch } = getColorHash(iri);
+	return `var(--mdld-iri-${h % 16},${lch})`;
+}
+function semanticSpans(text = "", { context } = {}) {
+	const ctx = {
+		...DEFAULT_CONTEXT,
+		...context
+	};
+	const spans = [];
+	let subject = "", scope = null;
+	const push = (start, end, kind, props) => {
+		if (end > start) spans.push({
+			start,
+			end,
+			kind,
+			...props
+		});
+	};
+	const fragment = (name) => subject.split("#")[0] + "#" + name;
+	const resolve = (term) => term.startsWith("#") ? fragment(term.slice(1)) : expandIRI(term, ctx);
+	function braces(found, inside) {
+		const open = text[inside] === "{" ? inside : text.lastIndexOf("{", inside);
+		const close = text.indexOf("}", inside + found.length - 1);
+		return open >= 0 && close >= 0 ? [open, close + 1] : null;
+	}
+	function enter(at, iri) {
+		const next = at < text.length ? text.lastIndexOf("\n", at) + 1 : at;
+		if (scope) push(scope.start, scope.start + text.slice(scope.start, next).trimEnd().length, "scope", { iri: scope.iri });
+		scope = iri ? {
+			start: next,
+			iri
+		} : null;
+	}
+	function annotation([at, to], value, fenced) {
+		const attrs = text.slice(at, to);
+		const sem = parseSemCached(attrs);
+		const words = [...attrs.slice(1, -1).matchAll(/\S+/g)];
+		const first = spans.length;
+		let predicate, declared, linked;
+		sem.entries.forEach((entry, i) => {
+			const word = words[i];
+			if (!word) return;
+			const start = at + 1 + word.index;
+			const minus = word[0].length > 1 && word[0][0] === "-";
+			const term = word[0].slice(minus ? 1 : 0);
+			const retract = minus && (entry.kind === "property" || entry.kind === "type");
+			let kind = entry.kind, iri;
+			if (entry.kind === "subject" || entry.kind === "fragment") {
+				kind = "subject";
+				iri = entry.kind === "fragment" ? fragment(entry.fragment) : expandIRI(entry.iri, ctx);
+				subject = declared = iri;
+				enter(at, iri);
+			} else if (entry.kind === "subjectReset") {
+				kind = "subject";
+				subject = "";
+				enter(at);
+			} else if (entry.kind === "object" || entry.kind === "softFragment") {
+				kind = "object";
+				iri = linked = resolve(term.slice(1));
+			} else if (entry.kind === "type") {
+				kind = "class";
+				iri = expandIRI(entry.iri, ctx);
+			} else if (entry.kind === "property") {
+				kind = entry.form === "!" ? "reverse" : entry.form === "?" ? "predicate" : "literal";
+				iri = expandIRI(entry.iri, ctx);
+				if (!entry.form) predicate = iri;
+			} else iri = entry.datatype && expandIRI(entry.datatype, ctx);
+			push(start, start + word[0].length, kind, {
+				iri,
+				retract
+			});
+		});
+		const iri = linked || declared || subject || void 0;
+		spans.splice(first, 0, {
+			start: at,
+			end: to,
+			kind: "annotation",
+			iri
+		});
+		if (!value) return;
+		const block = fenced || text.slice(...value).includes("\n");
+		const tint = predicate || linked || declared;
+		push(value[0], value[1], predicate ? "value" : "carrier", {
+			iri,
+			predicate,
+			tint,
+			block
+		});
+	}
+	for (const token of scanTokens(text).tokens) {
+		if (token.type === "prefix") {
+			const colon = token.iri.indexOf(":");
+			const base = colon > 0 && ctx[token.iri.slice(0, colon)];
+			ctx[token.prefix] = base ? base + token.iri.slice(colon + 1) : token.iri;
+			continue;
+		}
+		const [from, to] = token.range;
+		let cursor = from;
+		const locate = (needle, after = cursor) => {
+			const at = needle ? text.indexOf(needle, after) : -1;
+			return at >= 0 && at + needle.length <= to + 1 ? at : -1;
+		};
+		const trailing = (found, content) => {
+			const inside = text.lastIndexOf(found, to);
+			const range = inside >= from && braces(found, inside);
+			if (!range) return;
+			const start = content ? text.indexOf(content.split("\n")[0], from) : -1;
+			annotation(range, start >= 0 && start < range[0] ? [start, start + text.slice(start, range[0]).trimEnd().length] : null);
+		};
+		if (token.type === "standalone") {
+			const attrs = token.text.match(/\{[^}]*\}/)?.[0];
+			if (attrs) trailing(attrs);
+			continue;
+		}
+		if (token.type === "code") {
+			const inside = token.attrs ? locate(token.attrs) : -1;
+			const range = inside >= 0 && braces(token.attrs, inside);
+			if (range) annotation(range, token.valueRange, true);
+			continue;
+		}
+		for (const carrier of scanInlineCarriers(token.text)) {
+			if (!carrier.attrs) continue;
+			const inside = locate(carrier.attrs);
+			const range = inside >= 0 && braces(carrier.attrs, inside);
+			if (!range) continue;
+			const start = carrier.text ? text.lastIndexOf(carrier.text, range[0] - 1) : -1;
+			annotation(range, start >= cursor ? [start, start + carrier.text.length] : null);
+			cursor = range[1];
+		}
+		if (token.attrs) trailing(token.attrs, token.text);
+		const level = token.type === "heading" && /^\s*(#+)/.exec(text.slice(from, to + 1))?.[1].length;
+		if (level) {
+			const end = text.indexOf("\n", from);
+			push(from, end < 0 ? text.length : end, "heading", {
+				level,
+				iri: subject || void 0
+			});
+		}
+	}
+	enter(text.length);
+	return spans.sort((a, b) => a.start - b.start || b.end - a.end);
+}
+var box = (x, y, w, h, r = Math.min(4, w / 2, h / 2)) => `M${x + r} ${y}h${w - 2 * r}q${r} 0 ${r} ${r}v${h - 2 * r}q0 ${r} ${-r} ${r}h${2 * r - w}q${-r} 0 ${-r} ${-r}v${2 * r - h}q0 ${-r} ${r} ${-r}z`;
+var flat = (x, y, w) => `M${x} ${y}h${w}`;
+function wave(x, y, w) {
+	let d = `M${x} ${y}`;
+	for (let i = 0, up = -1; i < w; i += 3, up = -up) {
+		const step = Math.min(3, w - i);
+		d += `q${step / 2} ${2 * up} ${step} 0`;
+	}
+	return d;
+}
+var LINES = {
+	single: (x, y, w, h) => flat(x, y + h, w),
+	double: (x, y, w, h) => flat(x, y + h - 1, w) + flat(x, y + h + 2, w),
+	dashed: (x, y, w, h) => flat(x, y + h, w),
+	dotted: (x, y, w, h) => flat(x, y + h, w),
+	"sparse-dotted": (x, y, w, h) => flat(x, y + h, w),
+	wavy: (x, y, w, h) => wave(x, y + h + 1, w),
+	strike: (x, y, w, h) => flat(x, y + h / 2, w),
+	rail: (x, y, w, h) => `M${x - 5} ${y}v${h}`,
+	smile: (x, y, w, h) => {
+		const inset = w * .25;
+		const startX = x + inset;
+		const startY = y + h * .66;
+		const spanW = Math.max(0, w - inset * 2);
+		return `M${startX} ${startY}q${spanW / 2} ${h * .3} ${spanW} 0`;
+	},
+	rule: (x, y, w) => flat(x, y - 4, w)
+};
+function stroke(line, width) {
+	if (line === "dashed") return {
+		"stroke-width": width,
+		"stroke-dasharray": "5 3"
+	};
+	if (line === "dotted" || line === "sparse-dotted") return {
+		"stroke-width": width * 2,
+		"stroke-linecap": "round",
+		"stroke-dasharray": `0 ${width * (line === "dotted" ? 3.3 : 6)}`
+	};
+	if (line === "smile") return {
+		"stroke-width": width,
+		"stroke-linecap": "round"
+	};
+	return { "stroke-width": line === "rail" ? width * 1.5 : width };
+}
+var DOM = typeof document !== "undefined";
+var layers = DOM ? /* @__PURE__ */ new WeakMap() : null;
+function normalize(styles = {}) {
+	const config = {};
+	for (const kind of /* @__PURE__ */ new Set([...Object.keys(STYLES), ...Object.keys(styles)])) {
+		const given = Object.hasOwn(styles, kind) ? styles[kind] : {};
+		const style = given === null ? null : {
+			...STYLES[kind],
+			...typeof given === "string" ? { line: given } : given
+		};
+		if (style?.line === "solid") style.line = "single";
+		else if (style?.line && !Object.hasOwn(LINES, style.line)) {
+			console.warn(`mdld highlight: unknown line "${style.line}" for "${kind}"`);
+			style.line = null;
+		}
+		config[kind] = style;
+	}
+	return config;
+}
+var CSS_TEXT = `.mdld-overlay{position:absolute;margin:0;padding:0;overflow:hidden;pointer-events:none;z-index:1;mix-blend-mode:var(--mdld-blend,multiply)}
+.dark,[data-mdld-theme="dark"]{--mdld-blend:screen}[data-mdld-theme="light"]{--mdld-blend:multiply}
+mdld-editor{display:block;position:relative;height:320px;min-height:120px;box-sizing:border-box;padding:12px;line-height:2;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;tab-size:2;color:var(--mdld-text,inherit);caret-color:var(--mdld-caret,currentColor);white-space:pre-wrap;overflow-wrap:anywhere;overflow-y:auto;outline:none;cursor:text;user-select:text;-webkit-user-select:text}
+mdld-editor[data-empty]::before{content:attr(placeholder);color:var(--mdld-placeholder,#666);pointer-events:none;user-select:none}
+mdld-editor:focus[data-empty]::before{content:none}
+mdld-editor[readonly]{cursor:default}
+@supports (-moz-appearance:none){mdld-editor{overscroll-behavior:none}}`;
+var styled = false;
+function installStyle() {
+	if (styled || !DOM) return;
+	styled = true;
+	const style = document.createElement("style");
+	style.setAttribute("data-mdld-highlight", "");
+	style.textContent = CSS_TEXT;
+	document.head.prepend(style);
+}
+var svgNode = (name, attrs) => {
+	const node = document.createElementNS("http://www.w3.org/2000/svg", name);
+	for (const key in attrs) node.setAttribute(key, attrs[key]);
+	return node;
+};
+function search(n, test) {
+	let lo = 0, hi = n;
+	while (lo < hi) {
+		const mid = lo + hi >> 1;
+		test(mid) ? hi = mid : lo = mid + 1;
+	}
+	return lo;
+}
+function indexText(root) {
+	const nodes = [], starts = [];
+	let text = "";
+	const walker = document.createTreeWalker(root, 4);
+	for (let node; node = walker.nextNode();) {
+		if (!node.data) continue;
+		nodes.push(node);
+		starts.push(text.length);
+		text += node.data;
+	}
+	const range = document.createRange();
+	const point = (pos) => {
+		const i = Math.max(0, search(starts.length, (k) => starts[k] > pos) - 1);
+		return [nodes[i], Math.min(pos - starts[i], nodes[i].length)];
+	};
+	const select = (start, end) => {
+		const [node, offset] = point(end - 1);
+		range.setStart(...point(start));
+		range.setEnd(node, Math.min(offset + 1, node.length));
+		return range;
+	};
+	return {
+		text,
+		select
+	};
+}
+var rectsOf = (range, block) => block ? [range.getBoundingClientRect()] : range.getClientRects();
+/**
+* Highlight `element`, whose text is MD-LD source. Works for a scrolling editor
+* or a full-length document and never takes pointer events.
+*
+* @param {HTMLElement} element
+* @param {{ styles?: object, width?: number, context?: object }} [options]
+* @returns {{ update(): void, redraw(): void, configure(options): void,
+*             spanAt(x: number, y: number): object|undefined,
+*             spans: object[], connected: boolean, destroy(): void }}
+*/
+function highlight(element, options = {}) {
+	if (!DOM || !element?.parentNode) return null;
+	layers.get(element)?.destroy();
+	installStyle();
+	let settings = {}, config, width, index, spans = [], scopes = [], reach, band, shown = [0, 0], frame = 0, stale = true;
+	const apply = (next) => {
+		settings = {
+			...settings,
+			...next
+		};
+		config = normalize(settings.styles);
+		width = settings.width || 1.5;
+	};
+	apply(options);
+	const svg = svgNode("svg", {
+		class: "mdld-overlay",
+		"aria-hidden": "true"
+	});
+	const layer = svgNode("g", {});
+	svg.append(layer);
+	element.before(svg);
+	function read() {
+		stale = false;
+		index = indexText(element);
+		const all = semanticSpans(index.text, { context: settings.context });
+		spans = all.filter((s) => s.kind !== "scope");
+		scopes = all.filter((s) => s.kind === "scope");
+		let max = 0;
+		reach = spans.map((s) => max = Math.max(max, s.end));
+	}
+	function draw() {
+		cancelAnimationFrame(frame);
+		frame = 0;
+		if (stale) read();
+		const area = element.getBoundingClientRect();
+		band = null;
+		shown = [0, 0];
+		if (!area.width || !area.height) return layer.replaceChildren();
+		const at = svg.getBoundingClientRect();
+		const style = svg.style;
+		style.width = `${area.width}px`;
+		style.height = `${area.height}px`;
+		const [dx, dy] = (style.transform.match(/-?[\d.]+/g) || [0, 0]).map(Number);
+		style.transform = `translate(${dx + area.left - at.left}px,${dy + area.top - at.top}px)`;
+		const view = window.innerHeight;
+		const top = Math.max(area.top, 0) - view / 2;
+		const bottom = Math.min(area.bottom, view) + view / 2;
+		band = {
+			top: top - area.top,
+			bottom: bottom - area.top,
+			x: element.scrollLeft,
+			y: element.scrollTop,
+			slack: view / 3
+		};
+		const rectAt = (pos) => index.select(pos, pos + 1).getBoundingClientRect();
+		const first = search(spans.length, (i) => rectAt(reach[i] - 1).bottom >= top);
+		const last = search(spans.length, (i) => rectAt(spans[i].start).top > bottom);
+		shown = [first, last];
+		const fills = /* @__PURE__ */ new Map(), lines = /* @__PURE__ */ new Map();
+		const add = (map, key, d) => map.set(key, (map.get(key) || "") + d);
+		const css = getComputedStyle(element);
+		const left = parseFloat(css.paddingLeft) || 0, right = parseFloat(css.paddingRight) || 0;
+		const margin = config.scope;
+		if (margin?.line) {
+			const leading = (r) => Math.max(0, (parseFloat(css.lineHeight) || r.height) - r.height) / 2;
+			const from = search(scopes.length, (i) => rectAt(scopes[i].end - 1).bottom >= top);
+			for (let i = from; i < scopes.length; i++) {
+				const a = rectAt(scopes[i].start);
+				if (a.top > bottom) break;
+				const b = rectAt(scopes[i].end - 1);
+				const y = a.top - leading(a) - area.top + 1, h = b.bottom + leading(b) - area.top - 1 - y;
+				add(lines, `${margin.line}|${margin.width || width}|${margin.opacity || 1}|${margin.color || getIRIColor(scopes[i].iri)}`, LINES[margin.line](Math.max(1, left - 9) + 5, y, 0, h));
+			}
+		}
+		for (let n = first; n < last; n++) {
+			const span = spans[n];
+			const own = config[span.block ? "block" : span.kind], strike = span.retract && config.retract;
+			if (!own && !strike) continue;
+			const iri = span.tint || span.iri;
+			const level = span.level && Math.min(span.level, 4);
+			let rects = rectsOf(index.select(span.start, own?.line === "smile" ? span.start + 2 : span.end), span.block);
+			if (level) rects = [{
+				left: area.left + left,
+				top: rects[0]?.top,
+				width: area.width - left - right,
+				height: 0
+			}];
+			for (const r of rects) {
+				if (r.width < .5) continue;
+				const x = r.left - area.left, y = r.top - area.top;
+				for (const s of [own, strike]) {
+					if (!s) continue;
+					if (s.fill) {
+						const tinted = s.fill !== "iri" || span.tint;
+						const fill = s.fill !== "iri" ? s.fill : span.tint ? getIRIColor(span.tint) : CARRIER;
+						add(fills, `${tinted && s.opacity || 1}|${fill}`, box(x - 2, y - 1, r.width + 4, r.height + 2));
+					}
+					if (!s.line) continue;
+					let size = s.width || width, alpha = !s.fill && s.opacity || 1;
+					if (level) {
+						size *= [
+							2,
+							1.4,
+							1,
+							.7
+						][level - 1];
+						alpha *= [
+							1,
+							.75,
+							.55,
+							.4
+						][level - 1];
+					}
+					const color = s.color || (iri ? getIRIColor(iri) : "var(--mdld-heading,currentColor)");
+					add(lines, `${s.line}|${size}|${alpha}|${color}`, LINES[s.line](x, y, r.width, r.height));
+				}
+			}
+		}
+		const nodes = [];
+		for (const [key, d] of fills) {
+			const [opacity, color] = key.split("|");
+			const path = svgNode("path", { d });
+			path.style.fill = color;
+			path.style.fillOpacity = opacity;
+			nodes.push(path);
+		}
+		for (const [key, d] of lines) {
+			const [line, size, alpha, color] = key.split("|");
+			const path = svgNode("path", {
+				d,
+				fill: "none",
+				...stroke(line, +size)
+			});
+			path.style.stroke = color;
+			path.style.strokeOpacity = alpha;
+			nodes.push(path);
+		}
+		layer.removeAttribute("transform");
+		layer.replaceChildren(...nodes);
+	}
+	const redraw = () => {
+		frame ||= requestAnimationFrame(draw);
+	};
+	const update = () => {
+		stale = true;
+		redraw();
+	};
+	function spanAt(x, y) {
+		if (stale) draw();
+		let hit;
+		for (let n = shown[0]; n < shown[1]; n++) {
+			const span = spans[n];
+			if (span.kind === "heading" || !(span.predicate || span.iri) || hit && span.end - span.start >= hit.end - hit.start) continue;
+			const inside = (r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+			if (Array.prototype.some.call(rectsOf(index.select(span.start, span.end), span.block), inside)) hit = span;
+		}
+		return hit && {
+			...hit,
+			text: index.text.slice(hit.start, hit.end)
+		};
+	}
+	const onDoubleClick = ({ clientX, clientY }) => {
+		const detail = spanAt(clientX, clientY);
+		if (!detail) return;
+		detail.iri ||= detail.predicate;
+		element.dispatchEvent(new CustomEvent("mdld-iri", {
+			bubbles: true,
+			composed: true,
+			detail
+		}));
+	};
+	const onScroll = ({ target }) => {
+		if (target === element) {
+			if (!band) return redraw();
+			const dx = band.x - element.scrollLeft, dy = band.y - element.scrollTop;
+			layer.setAttribute("transform", `translate(${dx} ${dy})`);
+			if (Math.abs(dy) > band.slack || dx) redraw();
+		} else if (target === document || target.contains?.(element)) {
+			const area = element.getBoundingClientRect();
+			const top = Math.max(0, -area.top), bottom = Math.min(area.height, window.innerHeight - area.top);
+			if (bottom > top && (!band || top < band.top || bottom > band.bottom)) redraw();
+		}
+	};
+	const observer = new ResizeObserver(redraw);
+	observer.observe(element);
+	observer.observe(element.parentElement || element);
+	element.addEventListener("dblclick", onDoubleClick);
+	element.addEventListener("contentvisibilityautostatechange", redraw);
+	document.addEventListener("scroll", onScroll, {
+		capture: true,
+		passive: true
+	});
+	window.addEventListener("resize", redraw);
+	document.fonts?.addEventListener("loadingdone", redraw);
+	document.fonts?.ready.then(redraw);
+	const handle = {
+		update,
+		redraw,
+		spanAt,
+		configure(next) {
+			apply(next);
+			stale = true;
+			redraw();
+		},
+		get spans() {
+			if (stale) read();
+			return [...spans, ...scopes].sort((a, b) => a.start - b.start || b.end - a.end);
+		},
+		get connected() {
+			return svg.parentNode === element.parentNode;
+		},
+		destroy() {
+			cancelAnimationFrame(frame);
+			observer.disconnect();
+			element.removeEventListener("dblclick", onDoubleClick);
+			element.removeEventListener("contentvisibilityautostatechange", redraw);
+			document.removeEventListener("scroll", onScroll, { capture: true });
+			window.removeEventListener("resize", redraw);
+			document.fonts?.removeEventListener("loadingdone", redraw);
+			svg.remove();
+			layers.delete(element);
+		}
+	};
+	layers.set(element, handle);
+	draw();
+	return handle;
+}
+/** Set the text of a read-only view and highlight it, reusing its layer. */
+function highlightElement(element, text = "", options) {
+	if (!DOM || !element) return null;
+	element.textContent = text ?? "";
+	const existing = layers.get(element);
+	if (!existing?.connected) return highlight(element, options);
+	existing.configure(options);
+	return existing;
+}
+var clearHighlights = (element) => layers?.get(element)?.destroy();
+var highlightTokens = semanticSpans;
+STYLES.retract.color;
+var Base = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
+var MdldEditorImpl = class extends Base {
+	static observedAttributes = [
+		"value",
+		"readonly",
+		"height",
+		"line-width"
+	];
+	constructor() {
+		super();
+		installStyle();
+		this._options = {};
+		this.addEventListener("input", () => this._refresh());
+		this.addEventListener("keydown", (event) => {
+			if (event.key !== "Tab") return;
+			event.preventDefault();
+			document.execCommand("insertText", false, "  ");
+		});
+		this.addEventListener("paste", (event) => {
+			event.preventDefault();
+			const text = event.clipboardData?.getData("text/plain").replace(/\r\n?/g, "\n");
+			if (text) document.execCommand("insertText", false, text);
+		});
+	}
+	connectedCallback() {
+		this._applyReadonly();
+		this.setAttribute("spellcheck", "false");
+		this._refresh();
+		this._layer = highlight(this, this._options);
+	}
+	disconnectedCallback() {
+		this._layer?.destroy();
+		this._layer = null;
+	}
+	attributeChangedCallback(name, _, v) {
+		if (name === "value") this.value = v ?? "";
+		else if (name === "readonly") this._applyReadonly();
+		else if (name === "line-width") this._configure({ width: Number(v) });
+		else this.style.height = /^\d+$/.test(v) ? v + "px" : v || "";
+	}
+	_configure(options) {
+		Object.assign(this._options, options);
+		this._layer?.configure(options);
+	}
+	_applyReadonly() {
+		this.setAttribute("contenteditable", this.hasAttribute("readonly") ? "false" : "plaintext-only");
+		if (!this.hasAttribute("readonly") && this.contentEditable !== "plaintext-only") this.setAttribute("contenteditable", "true");
+	}
+	_refresh() {
+		this.toggleAttribute("data-empty", this.value === "");
+		this._layer?.update();
+	}
+	get value() {
+		return this.textContent ?? "";
+	}
+	set value(v) {
+		this.textContent = v ?? "";
+		this._refresh();
+	}
+	get styles() {
+		return this._options.styles;
+	}
+	set styles(styles) {
+		this._configure({ styles });
+	}
+	get context() {
+		return this._options.context;
+	}
+	set context(context) {
+		this._configure({ context });
+	}
+	get spans() {
+		return this._layer?.spans ?? semanticSpans(this.value, this._options);
+	}
+	spanAt(x, y) {
+		return this._layer?.spanAt(x, y);
+	}
+};
+if (DOM && typeof customElements !== "undefined" && !customElements.get("mdld-editor")) customElements.define("mdld-editor", MdldEditorImpl);
+var MdldEditor = DOM ? MdldEditorImpl : void 0;
 // src/index.js
 /**
 * Update the value of a quad in MDLD text and return the updated text
@@ -7337,4 +7359,4 @@ function updateValue({ text, quad, value, origin }) {
 	if (!location || !location.valueRange) return text;
 	return text.substring(0, location.valueRange.start) + value + text.substring(location.valueRange.end);
 }
-export { DATATYPES, DEFAULT_CONTEXT, DataFactory, MdldEditor, graph_default as QuadGraph, SUPPORTED_VOCABULARY, Store, Validator, checkLiterals, clearHighlights, createShapeDetector, deconstruct, evaluate, expandIRI, extract, extractGraph, generate, generateNode, hash, highlightElement, highlightTokens, isSupportedTerm, locate, merge, parse, parseSemanticBlock, recordTable, render, shortenIRI, updateValue, validate };
+export { DATATYPES, DEFAULT_CONTEXT, DataFactory, LINE_WIDTH, MdldEditor, graph_default as QuadGraph, STYLES, SUPPORTED_VOCABULARY, Store, Validator, checkLiterals, clearHighlights, createShapeDetector, deconstruct, evaluate, expandIRI, extract, extractGraph, generate, generateNode, getColorHash, hash, highlight, highlightElement, highlightTokens, isSupportedTerm, locate, merge, parse, parseSemanticBlock, recordTable, render, semanticSpans, shortenIRI, updateValue, validate };
