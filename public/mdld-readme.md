@@ -120,7 +120,7 @@ Or use `importmap` in the browser:
 
 
 ```javascript
-import { parse, generate, merge, render, deconstruct, highlightTokens } from 'mdld-parse';
+import { parse, generate, merge, render, deconstruct, semanticSpans } from 'mdld-parse';
 
 // Parse MDLD to RDF quads
 const { quads, primary, statements, origin } = parse({ text: mdldString });
@@ -132,8 +132,8 @@ console.log(origin); // Provenance tracking
 // Generate MDLD from quads
 const { text } = generate({ quads });
 
-// Tokenize MDLD text for syntax coloring (character offsets, not HTML)
-const tokens = highlightTokens(text);
+// Semantic spans of MD-LD text (character offsets, no DOM needed)
+const spans = semanticSpans(text); // [{ start, end, kind, iri, … }]
 
 // Render to semantic HTML with preserved annotations
 const html = render(text);
@@ -155,13 +155,8 @@ const merged = merge([doc1, doc2, doc3]);
 
 ## 📦 Installation
 
-**One file. Zero dependencies. Fully self-contained** — `mdld-parse.js`
-(~237 kB) is the entire engine: parser, canonical generator, SHACL validator
-(`evaluate`/`validate`/`extract`), graph renderer (`<quad-graph>`, browser-only,
-exported as `undefined` elsewhere), merge, render, and the token-based
-highlighter (`highlightTokens`, `highlightElement`, `clearHighlights`). There are no
-sub-path exports — everything is importable from `'mdld-parse'`, and the file
-can be air-gapped, vendored, or embedded anywhere ESM runs.
+**One file. Zero dependencies. Fully self-contained** — `mdld-parse.js` (~242 kB) is the entire engine: parser, canonical generator, SHACL validator (`evaluate`/`validate`/`extract`), graph renderer (`<quad-graph>`, browser-only, exported as `undefined` elsewhere), merge, render, and the semantic highlighter (`semanticSpans`, `highlight`, `highlightElement`,
+`<mdld-editor>`). There are no sub-path exports — everything is importable from `'mdld-parse'`, and the file can be air-gapped, vendored, or embedded anywhere ESM runs.
 
 ### Node.js
 
@@ -576,7 +571,7 @@ Locate quad origin entry for UI navigation.
 The core SHACL operation — one traversal produces violations *and* conformance-gated records.
 
 **Parameters:**
-- `text` (string, optional) — MD-LD source; parsed in place when no `quads`/`shapes`/`data` is given — `evaluate({ text })` is the one-call form
+- `text` (string, optional) — MD-LD source; parsed in place and merged with any quads provided — `evaluate({ text })` is the one-call form to get everything needed from the text - quads, retractions, violations, records and cleaned up md text with no annotations to check meaning against.
 - `quads` (array) — All quads; auto-classified into shapes + data via `createShapeDetector()`
 - `shapes` + `data` (arrays) — Pre-separated partitions (required for meta-shapes that validate shape documents themselves)
 - `shape` (string, optional) — Restrict evaluation to one shape IRI
@@ -594,11 +589,11 @@ The core SHACL operation — one traversal produces violations *and* conformance
 
 ### `validate(options)`
 
-Thin view over `evaluate()` for callers that only need the verdict.
+Thin view over `evaluate()` for callers that only need the verdict — `evaluate()` is the canonical API.
 
 **Parameters:** same as `evaluate()`.
 
-**Returns:** `{ conforms, results, illTyped }` where `results` is the violations array.
+**Returns:** `{ conforms, violations, results, illTyped }` — `violations` is the canonical field (same array as `evaluate().violations`); `results` is a back-compat alias.
 
 ### `extract(input, shapeIRI, options)` / `extractGraph(input, shapeIRI, options)`
 
@@ -621,7 +616,7 @@ Stateful validator for repeated checks against the same shapes — compiles once
 
 ```javascript
 const v = new Validator(shapeQuads, { context });
-v.validate(dataQuads);   // → { conforms, results }
+v.validate(dataQuads);   // → { conforms, violations, results, illTyped }
 ```
 
 ### `Store`
@@ -708,8 +703,7 @@ Visualize your RDF quads as an interactive force-directed graph with the zero-de
 
 ### Quick Start
 
-`<quad-graph>` ships **inside** `mdld-parse.js` — importing the library in a
-browser registers the custom element automatically. No second import, no
+`<quad-graph>` ships **inside** `mdld-parse.js` — importing the library in a browser registers the custom element automatically. No second import, no
 sub-path, no extra file:
 
 ```html
@@ -832,60 +826,150 @@ graph.addEventListener('settled', () => {
 });
 ```
 
-## ✏️ `<mdld-editor>`
+## ✏️ `<mdld-editor>` and semantic highlighting
 
-A zero-dependency MD-LD editor custom element — one `contenteditable="plaintext-only"` element whose DOM stays plain text. Syntax highlighting is applied with the CSS Custom Highlight API (`CSS.highlights` + `::highlight()`), so caret, selection, IME, paste, and undo remain native without overlay or `<span>` repainting. Ships inside `mdld-parse.js` and auto-registers in the browser, same as `<quad-graph>`. Browsers without Custom Highlight support still get a fully editable plaintext editor.
-
-The same painter backs the standalone helpers: `highlightTokens(code)` returns offset tokens (`{start, end, color, background}`), `highlightElement(el, code)` decorates any element's plain-text content in place, and `clearHighlights(el)` removes the decoration.
+Highlighter pens over a plain-text notebook. The text stays one untouched
+plain-text node; an SVG layer beneath it draws what the parser understood, so
+caret, selection, IME, paste and undo remain native. If something lights up, it
+parsed.
 
 ```html
 <mdld-editor id="editor" height="80svh"></mdld-editor>
 <script type="module">
   import { parse } from 'mdld-parse';
-  const ed = document.getElementById('editor');
-  ed.value = '[ex] <tag:demo,2026:>\n# Alice {ex:alice .prov:Person}';
-  ed.addEventListener('input', () => {
-    const { quads } = parse({ text: ed.value });
+  const editor = document.getElementById('editor');
+  editor.value = '[ex] <tag:demo,2026:>\n# Alice {=ex:alice .prov:Person label}';
+
+  editor.addEventListener('input', () => {
+    const { quads } = parse({ text: editor.value });
     document.querySelector('quad-graph').quads = quads;
   });
+
+  // Double-click any term or annotated text
+  editor.addEventListener('mdld-iri', (e) => console.log(e.detail.iri));
 </script>
 ```
 
+### Reading the marks
+
+Color identifies the **IRI**, shape identifies the **role**.
+
+| Source | Mark |
+|--------|------|
+| `=subject` | double underline |
+| `+object` | single underline |
+| `?predicate` | dashed underline |
+| `!reverse` | sparse dotted underline |
+| `literalPredicate` | wavy underline |
+| `.Class` | dotted underline |
+| `^^datatype` | a small smile under the carets |
+| `-?p` `-.C` `-p` | red strike through the term |
+| `{…}` | faint gray block |
+| Literal value | fill in its predicate's color (the last one wins) |
+| Other annotated text | fill in the color of its `+object`, else `=subject`, else neutral |
+| Code block, multiline value | one filled rectangle with a side rail |
+| `#` … `####` | rule above the heading, thinner and lighter with depth |
+| Current subject | rail in the left margin |
+
+`@language` and `^^datatype` draw nothing else.
+
+### Editor
+
 | Attribute | Default | Description |
 |-----------|---------|-------------|
-| `value` | `''` | Initial/editor content (also a get/set property) |
+| `value` | `''` | Initial content |
 | `height` | `320px` | Editor height (`80svh`, `400px`, …) |
+| `line-width` | `1.5` | Underline width in px |
 | `placeholder` | — | Placeholder text |
 | `readonly` | off | Read-only mode |
 
-- **Events** — `input` bubbles normally; listen on the element for live parse-on-type
-- **Methods** — `focus()`
-- **Theming** — `--mdld-text`, `--mdld-caret`, `--mdld-placeholder` CSS vars; font is fixed 12px monospace with `tab-size: 2`
-- **Keys** — Tab inserts two spaces; paste is normalized to plain text
-- `MdldEditor` is exported but `undefined` outside the DOM — feature-detect like `QuadGraph`
+| Member | Description |
+|--------|-------------|
+| `value` | Get or set the text |
+| `styles` | Per-kind style overrides (see below) |
+| `context` | Extra prefix context used to expand IRIs |
+| `spans` | Semantic spans of the current text |
+| `spanAt(x, y)` | Narrowest span with an IRI at a viewport point |
 
-## Styling by Type
+**Events:** `input` (native) and `mdld-iri`. **Keys:** Tab inserts two spaces;
+paste is normalized to plain text. `MdldEditor` is `undefined` outside the DOM.
 
-Use CSS attribute selectors to style elements by their RDF types:
+### Double-click: `mdld-iri`
 
-```css
-/* Style all Person entities */
-[data-iri$="Person"] { color: green; }
+The event bubbles and crosses shadow roots, so one listener can serve every
+highlighted element on a page.
 
-/* Style all Recipe entities */
-[data-types*="Recipe"] { background: #fff3cd; }
-
-/* Style entities with specific IRI */
-[data-iri="http://example.org/alice"] { font-weight: bold; }
+```js
+document.addEventListener('mdld-iri', (e) => {
+  const { iri, predicate, kind, retract, text, start, end } = e.detail;
+  openNode(iri);
+});
 ```
 
-## 🕸️ Crawling the graph
+For a term, `iri` is the term's own IRI. For annotated text and `{…}`, it is the
+node being described, and `predicate` carries the literal predicate of a value.
 
-MD-LD documents link to each other, so the graph is already on the wire.
-Link-following is a **client concern**, not a library one — it lives in the
-playground (`web/crawl.js`) and is documented in `docs/crawl.md`. The core
-stays pure: given knowledge, it parses, validates, extracts, renders, and
-displays it — acquisition is the caller's job.
+### Highlighting any element
+
+```js
+import { highlight, highlightElement } from 'mdld-parse';
+
+// Read-only view: sets the text and highlights it, reusing the layer next time
+highlightElement(pre, mdldText);
+
+// An element you manage yourself
+const layer = highlight(element, { width: 2 });
+layer.update();                               // after the text changes
+layer.configure({ styles: { scope: null } }); // change options
+layer.spanAt(x, y);                           // hit test
+layer.destroy();
+```
+
+The SVG layer is inserted just before the element, so the element needs a
+parent. It follows scrolling and resizing, ignores the pointer, and draws only
+what is near the viewport. `clearHighlights(element)` removes it.
+
+`semanticSpans(text, { context })` is the pure function underneath. Each span is
+`{ start, end, kind, iri?, predicate?, tint?, retract?, block?, level? }`, where
+`tint` is the IRI that colors a text fill.
+
+### Styles
+
+Each kind takes `{ line, fill, opacity, color, width }`, a line name as
+shorthand, or `null` to hide it. Overrides merge with the defaults.
+
+```js
+editor.styles = {
+  annotation: null,                    // no gray blocks
+  language: 'dotted',                  // off by default
+  literal: { color: 'gray' },          // keep the dots, change the color
+  value: { opacity: 0.25 }
+};
+```
+
+- **Kinds:** `subject`, `object`, `predicate`, `reverse`, `literal`, `class`,
+  `datatype`, `language`, `retract`, `carrier`, `value`, `block`, `annotation`,
+  `heading`, `scope`
+- **Lines:** `single`, `double`, `dashed`, `dotted`, `sparse-dotted`, `wavy`,
+  `strike`, `smile`, `rail`, `rule`
+
+### Theming
+
+`getIRIColor(iri)` gives the same color everywhere you need it (labels, lists,
+graph nodes).
+
+| CSS variable | Controls |
+|--------------|----------|
+| `--mdld-iri-0` … `--mdld-iri-15` | IRI palette slots |
+| `--mdld-value-opacity` | Text fill strength (`.16`) |
+| `--mdld-carrier` | Fill for text with no IRI color |
+| `--mdld-annotation` | `{…}` blocks |
+| `--mdld-retract` | Retraction strike |
+| `--mdld-heading` | Heading rule with no subject |
+| `--mdld-text`, `--mdld-caret`, `--mdld-placeholder` | Editor text |
+
+Add the `dark` class or `data-mdld-theme="dark"` to an ancestor for dark
+backgrounds.
 
 ## ✅ SHACL Validation
 
@@ -900,13 +984,14 @@ const report = evaluate({ quads });
 // violations and records are mutually exclusive by construction
 // recordTable(pojo) renders one record as a semantic HTML table (no CSS)
 
-// validate() / extract() are thin views over evaluate()
-const v = validate({ quads });                // → { conforms, results }
+// validate() / extract() are thin views over evaluate() (evaluate() is canonical)
+const v = validate({ quads });                // → { conforms, violations, results, illTyped }
 const pojos = extract({ quads }, 'tag:ex,PersonShape');
 // or: new Validator(shapeQuads).validate(dataQuads)
 ```
 
 - **Full SHACL 1.1 Core surface** — every constraint component (except  `qualifiedValueShapesDisjoint`, deprecated in the 1.2 WD), all target  types, all property path types (IRI structures — no blank nodes needed), logical constraints (`not`/`and`/`or`/`xone` with RDF lists), qualified counts, closed shapes, `sh:message` templates (`{$value}`/`{$path}`/`{$focusNode}`), `sh:severity`/`sh:deactivated`. SHACL 1.2 WD additions are documented future work.
+- **Partial RDFS entailment** — `rdfs:subClassOf` traversal for `sh:class` and `sh:targetClass`; `rdfs:subPropertyOf` traversal across every path form (simple, inverse, alternative, sequence, zero/one-or-more, zero-or-one), `sh:targetSubjectsOf`/`targetObjectsOf`, `sh:closed`, and `extractGraph` projection — a triple whose predicate sub-properties the declared path satisfies it. Domain/range inference remains out of scope.
 - **Out of scope by design** — SHACL-SPARQL, SHACL-AF, SHACL-JS (`sh:js` and friends — no code execution, validation stays a pure text→verdict loop)
 - **Shape-driven extraction (v1.2.1)** — `extract()` projects quads through  a shape into typed JS objects (`sh:name` keys, datatype casting, nested `sh:node`/`sh:qualifiedValueShape`, RDF lists → arrays) — emitting only fields that conform, so every key is a validated fact; `extractGraph()` returns the quad sub-graph a shape permits — the `rdf-lens` idea with zero dependencies
 - **Record tables** — `recordTable(pojo)` renders one `evaluate()`/`extract()` record as a semantic HTML table: escaped text, `<time>` dates, nested POJOs/arrays, no CSS — the human-facing finisher for the fixed POJO surface
