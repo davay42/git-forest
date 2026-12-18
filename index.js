@@ -44,6 +44,12 @@ const COOKIE_NAME = process.env.AUTH_COOKIE_NAME || 'forest_session';
 const MAX_AGE_DAYS = envInt('AUTH_MAX_AGE_DAYS', 90);
 const RENEWAL_WINDOW_DAYS = envInt('AUTH_RENEWAL_WINDOW_DAYS', 30);
 
+// Origins allowed to embed this site in a frame (CSP frame-ancestors).
+// Space-separated; override with FRAME_ANCESTORS env var.
+const FRAME_ANCESTOR_ORIGINS = (process.env.FRAME_ANCESTORS ||
+  "'self' http://localhost:* https://localhost:*")
+  .split(/\s+/).filter(Boolean);
+
 // ─── BREATHING CONFIGURATION ───────────────────────────────────────────────
 const BREATH_MS = envInt('BREATH_MS', 20 * 1000);
 const SLEEP_AFTER_MS = envInt('SLEEP_AFTER_MS', 2 * 60 * 1000);
@@ -220,7 +226,7 @@ function getClientIp(req) {
 
 function addSecurityHeaders(res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Content-Security-Policy', `frame-ancestors ${FRAME_ANCESTOR_ORIGINS.join(' ')}`);
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 }
 
@@ -500,8 +506,12 @@ function handleGit(req, res, ip) {
   };
 
   const git = spawn(GIT_HTTP_BACKEND, [], { env });
-  if (req.method === "POST" && req.headers["content-length"]) {
+  if (req.method === "POST") {
+    // Push packs arrive chunked (no Content-Length) — pipe until EOF.
     req.pipe(git.stdin);
+    req.on("aborted", () => git.stdin.destroy());
+    req.on("error", () => git.stdin.destroy());
+    git.stdin.on("error", () => { });
   } else {
     git.stdin.end();
   }
