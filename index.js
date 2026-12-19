@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createServer, request, Agent } from "node:http";
 import { spawn, execFile } from "node:child_process";
-import { readdir, readFile, unlink, stat, mkdir, writeFile } from "node:fs/promises";
+import { readdir, readFile, unlink, stat, mkdir, writeFile, realpath } from "node:fs/promises";
 import { existsSync, watch as watchSync, readFileSync } from "node:fs";
 import { join, extname } from "node:path";
 import { promisify } from "node:util";
@@ -29,6 +29,9 @@ const envInt = (key, fallback) => {
   return Number.isFinite(val) ? val : fallback;
 };
 
+const PROXY_TIMEOUT_MS = envInt('PROXY_TIMEOUT_MS', 0);   // upstream component timeout (0 = off)
+const COMPONENT_SIGKILL_MS = envInt('COMPONENT_SIGKILL_MS', 0); // SIGKILL old component after grace (0 = off)
+
 const RATE_LIMIT_MAX = envInt('RATE_LIMIT_MAX', 5);
 const RATE_LIMIT_WINDOW_MS = envInt('RATE_LIMIT_WINDOW_MS', 60000);
 const RATE_LIMIT_CLEANUP_MS = envInt('RATE_LIMIT_CLEANUP_MS', 60000);
@@ -43,6 +46,7 @@ const AUTH_SECRET = process.env.AUTH_SECRET || crypto.randomBytes(32).toString('
 const COOKIE_NAME = process.env.AUTH_COOKIE_NAME || 'forest_session';
 const MAX_AGE_DAYS = envInt('AUTH_MAX_AGE_DAYS', 90);
 const RENEWAL_WINDOW_DAYS = envInt('AUTH_RENEWAL_WINDOW_DAYS', 30);
+const COOKIE_RE = new RegExp(`(?:^|;\\s*)${COOKIE_NAME.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}=([^;]+)`);
 
 // Origins allowed to embed this site in a frame (CSP frame-ancestors).
 // Space-separated; override with FRAME_ANCESTORS env var.
@@ -85,8 +89,11 @@ let breathCount = 0;
 let commitCount = 0;
 
 // ─── AUTONOMIC GIT MANAGEMENT (BREATHING) ──────────────────────────────────
+let breathRunning = false;
 function startBreathing() {
   setInterval(async () => {
+    if (breathRunning) return; // re-entrancy guard: a slow breath must not overlap the next tick
+    breathRunning = true;
     const quiet = Date.now() - lastActivity;
 
     try {
@@ -117,6 +124,8 @@ function startBreathing() {
       }
     } catch (err) {
       console.error('[breath] Error:', err.message);
+    } finally {
+      breathRunning = false;
     }
   }, BREATH_MS);
 }
@@ -192,6 +201,18 @@ function timingSafeEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+// Hash both sides first so timingSafeEqual never throws on length mismatch —
+// a wrong-length token used to 500 instead of comparing cleanly.
+function secretEq(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function isValidInternalToken(token) {
+  return !!token && (secretEq(token, RELOAD_TOKEN) || (!!GIT_SECRET && secretEq(token, GIT_SECRET)));
+}
+
 const authBuckets = new Map();
 setInterval(() => {
   const now = Date.now();
@@ -209,7 +230,7 @@ function recordFailedAuth(ip) {
   const now = Date.now();
   const entry = authBuckets.get(ip);
   if (!entry || now > entry.resetAt) {
-    if (authBuckets.size > 10000) authBuckets.clear();
+    if (authBuckets.size > 10000) authBuckets.delete(authBuckets.keys().next().value);
     authBuckets.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
   } else {
     entry.count++;
@@ -219,7 +240,14 @@ function recordFailedAuth(ip) {
 function getClientIp(req) {
   if (TRUST_PROXY) {
     const forwarded = req.headers['x-forwarded-for'];
-    if (forwarded) return forwarded.split(',')[0].trim();
+    if (forwarded) {
+      const hops = forwarded.split(',').map(s => s.trim()).filter(Boolean);
+      if (hops.length) {
+        // Rightmost hop — the entry appended by your own proxy, not the
+        // client-controllable first entry.
+        return hops[hops.length - 1];
+      }
+    }
   }
   return req.socket.remoteAddress;
 }
@@ -238,7 +266,7 @@ function signDevice(deviceId, issuedAt) {
 }
 
 function processIdentity(req, res) {
-  const cookieMatch = req.headers.cookie?.match(new RegExp(`${COOKIE_NAME}=([^;]+)`));
+  const cookieMatch = req.headers.cookie?.match(COOKIE_RE);
   const token = cookieMatch ? cookieMatch[1] : null;
 
   let deviceId = null;
@@ -287,10 +315,23 @@ function processIdentity(req, res) {
   req.forestDeviceId = deviceId;
 }
 
+// Identity headers the kernel injects toward components. Single source for
+// both the HTTP proxy and the WebSocket upgrade path.
+function identityHeaders(req) {
+  const headers = {};
+  if (req.forestDeviceId) headers['x-forest-device-id'] = req.forestDeviceId;
+  const userId = deviceUserMap.get(req.forestDeviceId);
+  if (userId) headers['x-forest-user-id'] = userId;
+  return headers;
+}
+
 // ─── DEVICE-USER MAP (File-based with fs.watch) ─────────────────────────────
 function loadDeviceMap() {
   try {
-    if (!existsSync(USER_STATE_FILE)) return;
+    if (!existsSync(USER_STATE_FILE)) {
+      deviceUserMap.clear();
+      return;
+    }
     const raw = readFileSync(USER_STATE_FILE, 'utf8');
     const data = JSON.parse(raw);
     deviceUserMap.clear();
@@ -298,7 +339,9 @@ function loadDeviceMap() {
       deviceUserMap.set(k, v);
     }
     console.log(`[identity] 🗺️ Loaded ${deviceUserMap.size} device mappings`);
-  } catch { }
+  } catch (err) {
+    console.warn('[identity] users.json reload failed, keeping existing map:', err.message);
+  }
 }
 
 function watchDeviceMap() {
@@ -385,6 +428,9 @@ async function swapComponent(name) {
   if (oldComponent) {
     oldComponent.proc.kill("SIGTERM");
     setTimeout(() => unlink(oldComponent.socketPath).catch(() => { }), COMPONENT_CLEANUP_DELAY_MS);
+    if (COMPONENT_SIGKILL_MS > 0) {
+      setTimeout(() => { try { oldComponent.proc.kill("SIGKILL"); } catch { } }, COMPONENT_SIGKILL_MS);
+    }
   }
 }
 
@@ -397,8 +443,12 @@ function killComponent(name) {
 }
 
 // ─── STATIC FILE SERVER ────────────────────────────────────────────────────
-async function serveStatic(req, res) {
-  const url = new URL(req.url, "http://localhost");
+let publicRealPath; // resolved once — realpath(PUBLIC_DIR) per request was waste
+async function getPublicRealPath() {
+  return publicRealPath ??= await realpath(PUBLIC_DIR);
+}
+
+async function serveStatic(req, res, url) {
   let decoded;
   try {
     decoded = decodeURIComponent(url.pathname);
@@ -435,6 +485,13 @@ async function serveStatic(req, res) {
     if (stats.isDirectory()) {
       finalPath = join(filePath, 'index.html');
     }
+    const realFile = await realpath(finalPath);
+    const realRoot = await getPublicRealPath();
+    if (realFile !== realRoot && !realFile.startsWith(realRoot + '/')) {
+      res.writeHead(403);
+      return res.end("Forbidden");
+    }
+    finalPath = realFile;
     const content = await readFile(finalPath);
     const type = MIME[extname(finalPath)] || "application/octet-stream";
     res.writeHead(200, { "Content-Type": `${type}; charset=utf-8` });
@@ -468,7 +525,8 @@ function checkGitAuth(req, res, ip) {
 
   const auth = req.headers.authorization;
   if (!auth || !auth.startsWith("Basic ")) {
-    recordFailedAuth(ip);
+    // Credential-less probes are normal git client behavior — never count
+    // them as failures (counting them caused shared-IP lockouts).
     res.writeHead(401, { "WWW-Authenticate": "Basic realm=\"git-forest\"" });
     res.end("Unauthorized");
     return null;
@@ -476,7 +534,9 @@ function checkGitAuth(req, res, ip) {
 
   const base64 = auth.split(" ")[1];
   const credentials = Buffer.from(base64, "base64").toString("utf-8");
-  const [user, password] = credentials.split(":");
+  const sep = credentials.indexOf(":");
+  const user = sep === -1 ? credentials : credentials.slice(0, sep);
+  const password = sep === -1 ? "" : credentials.slice(sep + 1);
 
   if (!password || !timingSafeEqual(password, GIT_SECRET)) {
     recordFailedAuth(ip);
@@ -487,11 +547,10 @@ function checkGitAuth(req, res, ip) {
   return user || "git-user";
 }
 
-function handleGit(req, res, ip) {
+function handleGit(req, res, ip, url) {
   const remoteUser = checkGitAuth(req, res, ip);
   if (!remoteUser) return;
 
-  const url = new URL(req.url, "http://localhost");
   const env = {
     ...process.env,
     GIT_PROJECT_ROOT: ROOT,
@@ -506,6 +565,12 @@ function handleGit(req, res, ip) {
   };
 
   const git = spawn(GIT_HTTP_BACKEND, [], { env });
+  git.on("error", (err) => {
+    console.error("[git] backend spawn failed:", err.message);
+    if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain" });
+    res.end("Git backend unavailable");
+  });
+  res.on("close", () => { try { git.kill(); } catch { } });
   if (req.method === "POST") {
     // Push packs arrive chunked (no Content-Length) — pipe until EOF.
     req.pipe(git.stdin);
@@ -538,7 +603,14 @@ function handleGit(req, res, ip) {
     }
   });
   git.stderr.on("data", d => console.error(`[git stderr] ${d.toString().trim()}`));
-  git.on("close", (code) => { res.end(); });
+  git.on("close", (code) => {
+    if (!res.headersSent) {
+      res.writeHead(code === 0 ? 200 : 502, { "Content-Type": "text/plain" });
+      res.end(code === 0 ? "" : "Git backend error");
+      return;
+    }
+    res.end();
+  });
 }
 
 // ─── HTTP PROXY ────────────────────────────────────────────────────────────
@@ -571,6 +643,8 @@ async function detectProxyMode() {
 
 function rawProxyToComponent(req, res, component, strippedUrl, headers) {
   const sock = net.connect({ path: component.socketPath });
+  if (PROXY_TIMEOUT_MS > 0) sock.setTimeout(PROXY_TIMEOUT_MS, () => sock.destroy(new Error('component timeout')));
+  res.on("close", () => { if (!res.writableFinished) sock.destroy(); });
   // Connection: close upstream — the proxy ends res when the socket closes,
   // so keep-alive would leave fetch() hanging forever.
   const fwd = Object.entries(headers).filter(([k]) => k.toLowerCase() !== 'connection');
@@ -606,24 +680,28 @@ function rawProxyToComponent(req, res, component, strippedUrl, headers) {
   sock.on("close", () => res.end());
 }
 
-function proxyToComponent(req, res, segment, isSubdomain = false) {
+function proxyToComponent(req, res, segment, isSubdomain = false, url = null) {
   const component = components.get(segment);
   if (!component) {
     res.writeHead(502);
     return res.end("Component unavailable");
   }
 
-  let strippedUrl = req.url;
-  if (!isSubdomain) {
+  // Forward the path we actually routed on (normalized), not the raw req.url —
+  // otherwise '/./blog/x' reaches the component as a different path than routed.
+  let strippedUrl;
+  if (isSubdomain) {
+    strippedUrl = (url ? url.pathname : req.url) + (url ? url.search : '');
+  } else {
+    const pathname = url ? url.pathname : req.url.split('?')[0];
+    const search = url ? url.search : (req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '');
     const prefixLength = segment.length + 1;
-    strippedUrl = req.url.slice(prefixLength);
+    strippedUrl = pathname.slice(prefixLength) + search;
     if (!strippedUrl.startsWith('/')) strippedUrl = '/' + strippedUrl;
   }
 
   const headers = { ...req.headers };
-  if (req.forestDeviceId) headers['x-forest-device-id'] = req.forestDeviceId;
-  const userId = deviceUserMap.get(req.forestDeviceId);
-  if (userId) headers['x-forest-user-id'] = userId;
+  Object.assign(headers, identityHeaders(req));
 
   if (RAW_PROXY) return rawProxyToComponent(req, res, component, strippedUrl, headers);
 
@@ -634,12 +712,25 @@ function proxyToComponent(req, res, segment, isSubdomain = false) {
     method: req.method,
     headers
   }, (proxyRes) => {
-    res.writeHead(proxyRes.statusCode, proxyRes.headers);
+    const outHeaders = { ...proxyRes.headers };
+    // Merge the kernel's Set-Cookie (device identity) with the component's —
+    // previously the component's header clobbered the kernel's entirely.
+    const mine = res.getHeader('Set-Cookie');
+    res.removeHeader('Set-Cookie');
+    if (mine) {
+      const combined = [].concat(mine, outHeaders['set-cookie'] || []);
+      outHeaders['set-cookie'] = combined;
+    }
+    res.writeHead(proxyRes.statusCode, outHeaders);
     proxyRes.pipe(res);
   });
 
+  if (PROXY_TIMEOUT_MS > 0) {
+    proxyReq.setTimeout(PROXY_TIMEOUT_MS, () => proxyReq.destroy(new Error('component timeout')));
+  }
+  res.on("close", () => { if (!res.writableFinished) proxyReq.destroy(); });
   proxyReq.on("error", () => {
-    res.writeHead(502);
+    if (!res.headersSent) res.writeHead(502);
     res.end("Component unavailable");
   });
   req.pipe(proxyReq);
@@ -681,32 +772,51 @@ const server = createServer(async (req, res) => {
   try {
     addSecurityHeaders(res);
 
+    const url = new URL(req.url, "http://localhost");
+    const path = url.pathname;
+    let ip;
+    const clientIp = () => (ip ??= getClientIp(req));
+
     const internalToken = req.headers['x-forest-token'];
-    const isReload = internalToken && (internalToken === RELOAD_TOKEN || (GIT_SECRET && timingSafeEqual(Buffer.from(internalToken, 'utf8'), Buffer.from(GIT_SECRET, 'utf8'))));
-    const isInternalCall = isReload;
+    const isInternalCall = isValidInternalToken(internalToken);
+
+    // Throttle invalid token guesses on every path, not just /git — the
+    // reload/status endpoints are a guessing oracle.
+    if (internalToken && !isInternalCall) {
+      if (isRateLimited(clientIp())) {
+        res.writeHead(429, { "Content-Type": "text/plain" });
+        return res.end("Too many failed attempts. Try again later.");
+      }
+      recordFailedAuth(clientIp());
+    }
 
     if (!isInternalCall) {
       delete req.headers['x-forest-device-id'];
       delete req.headers['x-forest-token'];
       delete req.headers['x-forest-user-id'];
-      processIdentity(req, res);
-      if (req.forestDeviceId) req.headers['x-forest-device-id'] = req.forestDeviceId;
-    } else {
-      if (req.headers['x-forest-device-id']) {
-        req.forestDeviceId = req.headers['x-forest-device-id'];
-      }
     }
 
-    const url = new URL(req.url, "http://localhost");
-    const path = url.pathname;
-    const ip = getClientIp(req);
+    // Identity is only consumed by the component proxy — static files, /git
+    // and /_forest/* never pay for HMAC verification or cookie issuance.
+    let identityDone = false;
+    const ensureIdentity = () => {
+      if (identityDone) return;
+      identityDone = true;
+      if (!isInternalCall) {
+        processIdentity(req, res);
+        if (req.forestDeviceId) req.headers['x-forest-device-id'] = req.forestDeviceId;
+      } else if (req.headers['x-forest-device-id']) {
+        req.forestDeviceId = req.headers['x-forest-device-id'];
+      }
+    };
 
     const host = (req.headers.host || '').split(':')[0];
     const parts = host.split('.');
     const subdomain = parts[0];
 
     if (host !== 'localhost' && host !== '127.0.0.1' && parts.length > 1 && components.has(subdomain)) {
-      return proxyToComponent(req, res, subdomain, true);
+      ensureIdentity();
+      return proxyToComponent(req, res, subdomain, true, url);
     }
 
     if (path === "/_forest/health" && req.method === "GET") {
@@ -715,10 +825,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (path === "/_forest/reload" && req.method === "POST") {
-      const token = req.headers['x-forest-token'];
-      const isValid = (token === RELOAD_TOKEN) || (GIT_SECRET && timingSafeEqual(Buffer.from(token, 'utf8'), Buffer.from(GIT_SECRET, 'utf8')));
-
-      if (!isValid) {
+      if (!isInternalCall) {
         res.writeHead(403, { "Content-Type": "text/plain" });
         return res.end("Forbidden: Invalid reload token");
       }
@@ -775,12 +882,14 @@ const server = createServer(async (req, res) => {
       return res.end(JSON.stringify(status, null, 2));
     }
 
-    if (path.startsWith("/git")) {
+    // Exact prefix match — '/github.png' or '/git-notes/...' must not be
+    // swallowed by the git backend.
+    if (path === "/git" || path.startsWith("/git/")) {
       if (!GIT_SECRET) {
         res.writeHead(404, { "Content-Type": "text/plain" });
         return res.end("Not Found");
       }
-      return handleGit(req, res, ip);
+      return handleGit(req, res, clientIp(), url);
     }
 
     const segment = path.split("/")[1];
@@ -789,10 +898,11 @@ const server = createServer(async (req, res) => {
         res.writeHead(301, { "Location": `/${segment}/${url.search}` });
         return res.end();
       }
-      return proxyToComponent(req, res, segment);
+      ensureIdentity();
+      return proxyToComponent(req, res, segment, false, url);
     }
 
-    await serveStatic(req, res);
+    await serveStatic(req, res, url);
   } catch (err) {
     console.error("[core] Unhandled error:", err);
     if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" });
@@ -801,8 +911,21 @@ const server = createServer(async (req, res) => {
 });
 
 // ─── RELOAD MANAGER ────────────────────────────────────────────────────────
+// A reload that arrives while one is in flight is merged into a pending
+// request ('all' = full scan, Set = targeted dirs) and drained when the
+// current reload finishes — concurrent reloads are never silently dropped.
+let queuedReload;
+
 async function performReload(targetComponents = null) {
-  if (isReloading) return;
+  if (isReloading) {
+    if (!targetComponents || targetComponents.length === 0 || queuedReload === 'all') {
+      queuedReload = 'all';
+    } else {
+      queuedReload = queuedReload instanceof Set ? queuedReload : new Set();
+      for (const t of targetComponents) queuedReload.add(t);
+    }
+    return;
+  }
   isReloading = true;
 
   const targetMsg = targetComponents ? ` (Targeted: ${targetComponents.join(', ')})` : " (Full scan)";
@@ -837,6 +960,11 @@ async function performReload(targetComponents = null) {
     console.error("[sync] Reload failed:", err);
   } finally {
     isReloading = false;
+    if (queuedReload !== undefined) {
+      const q = queuedReload;
+      queuedReload = undefined;
+      performReload(q === 'all' ? null : [...q]).catch(err => console.error("[sync] Queued reload failed:", err));
+    }
   }
 }
 
@@ -877,11 +1005,23 @@ while read oldrev newrev refname; do
         continue
     fi
     if git diff --name-only $oldrev $newrev | grep -q "^index.js$"; then
-        echo "[git-forest] Core updated. Triggering full container restart."
-        kill -TERM 1
+        # Never restart PID 1 for a broken core — the git endpoint lives in the
+        # same process, so a syntax error would brick the deploy channel.
+        # .mjs extension forces the ESM parse goal; plain 'node --check' on a
+        # .js file can false-pass.
+        CHK=$(mktemp /tmp/gf-core-check-XXXXXX.mjs)
+        if git show $newrev:index.js > "$CHK" 2>/dev/null && node --check "$CHK" >/dev/null 2>&1; then
+            echo "[git-forest] Core updated. Triggering full container restart."
+            kill -TERM 1
+        else
+            echo "[git-forest] Core index.js failed syntax check - NOT restarting. Fix and push again."
+        fi
+        rm -f "$CHK"
         exit 0
     fi
-    CHANGED_DIRS=$(git diff --name-only $oldrev $newrev | grep -v "^index.js$" | grep -v "^public/" | grep -v "^\\.env" | sed 's|/.*||' | sort -u | tr '\\n' ',' | sed 's/,$//')
+    # Only directories that actually contain index.js are components — root
+    # files (README.md, users.json, ...) must not be treated as component names.
+    CHANGED_DIRS=$(git diff --name-only $oldrev $newrev | grep -v "^index.js$" | grep -v "^public/" | grep -v "^\\.env" | sed 's|/.*||' | sort -u | while read d; do git cat-file -e "$newrev:$d/index.js" 2>/dev/null && echo "$d"; done | tr '\\n' ',' | sed 's/,$//')
     if [ -n "$CHANGED_DIRS" ]; then
         echo "[git-forest] Targeted reload for: $CHANGED_DIRS"
         curl -s -X POST -H "x-forest-token: ${RELOAD_TOKEN}" -H "x-forest-changed-dirs: $CHANGED_DIRS" ${coreURL}/_forest/reload > /dev/null 2>&1 || true
@@ -900,7 +1040,7 @@ done
 # Forest Git Hook - post-commit: commits are local deploys.
 [ "$GIT_FOREST_AUTONOMIC" = "1" ] && exit 0
 
-CHANGED_DIRS=$(git diff --name-only 'HEAD@{1}' HEAD 2>/dev/null | grep "/" | sed 's|/.*||' | sort -u | tr '\\n' ',' | sed 's/,$//')
+CHANGED_DIRS=$(git diff --name-only 'HEAD@{1}' HEAD 2>/dev/null | grep "/" | sed 's|/.*||' | sort -u | while read d; do git cat-file -e "HEAD:$d/index.js" 2>/dev/null && echo "$d"; done | tr '\\n' ',' | sed 's/,$//')
 if [ -n "$CHANGED_DIRS" ]; then
     echo "[git-forest] Commit deploy: $CHANGED_DIRS"
     curl -s -X POST -H "x-forest-token: ${RELOAD_TOKEN}" -H "x-forest-changed-dirs: $CHANGED_DIRS" ${coreURL}/_forest/reload > /dev/null 2>&1 || true
@@ -916,6 +1056,12 @@ fi
     console.error('[boot] ❌ Failed to write git hooks:', err.message);
     throw err;
   }
+
+  // Append-only history on the /git origin — blocks force-push and branch
+  // deletion.
+  await exec('git', ['config', 'receive.denyNonFastForwards', 'true'], { cwd: ROOT }).catch(() => { });
+  await exec('git', ['config', 'receive.denyDeletes', 'true'], { cwd: ROOT }).catch(() => { });
+  console.log('[boot] 🛡️  Git receive: non-fast-forward and delete denied');
 }
 
 // ─── GIT INITIALIZATION ────────────────────────────────────────────────────
@@ -926,6 +1072,13 @@ async function freshInit() {
     await exec('git', ['config', 'user.email', 'forest@local'], { cwd: ROOT });
     await exec('git', ['config', 'user.name', 'Forest Server'], { cwd: ROOT });
     await exec('git', ['config', 'receive.denyCurrentBranch', 'updateInstead'], { cwd: ROOT });
+    if (!existsSync(join(ROOT, '.gitignore'))) {
+      await writeFile(join(ROOT, '.gitignore'),
+        '# git-forest soil — never commit secrets or runtime state\n' +
+        '.env\n.env.local\n.env.production\n.env.*.local\nusers.json\n*.sock\n',
+        { mode: 0o644 });
+      console.log('[boot] 📄 Wrote default .gitignore');
+    }
     await exec('git', ['add', '.'], { cwd: ROOT });
 
     const { stdout: staged } = await exec('git', ['diff', '--staged', '--name-only'], { cwd: ROOT });
@@ -966,16 +1119,7 @@ function setupWebSocketUpgrade() {
   server.on('upgrade', (req, socket, head) => {
     try {
       const internalToken = req.headers['x-forest-token'];
-      const isReload = internalToken && (internalToken === RELOAD_TOKEN || (GIT_SECRET && timingSafeEqual(Buffer.from(internalToken, 'utf8'), Buffer.from(GIT_SECRET, 'utf8'))));
-      const isInternalCall = isReload;
-
-      if (!isInternalCall) {
-        delete req.headers['x-forest-device-id'];
-        delete req.headers['x-forest-token'];
-        delete req.headers['x-forest-user-id'];
-        processIdentity(req, null);
-        if (req.forestDeviceId) req.headers['x-forest-device-id'] = req.forestDeviceId;
-      }
+      const isInternalCall = isValidInternalToken(internalToken);
 
       const url = new URL(req.url, "http://localhost");
       const path = url.pathname;
@@ -987,6 +1131,17 @@ function setupWebSocketUpgrade() {
         return;
       }
 
+      // Identity only matters once we know a component will receive the upgrade.
+      if (!isInternalCall) {
+        delete req.headers['x-forest-device-id'];
+        delete req.headers['x-forest-token'];
+        delete req.headers['x-forest-user-id'];
+        processIdentity(req, null);
+        if (req.forestDeviceId) req.headers['x-forest-device-id'] = req.forestDeviceId;
+      } else if (req.headers['x-forest-device-id']) {
+        req.forestDeviceId = req.headers['x-forest-device-id'];
+      }
+
       const component = components.get(segment);
       const componentSocket = net.connect(component.socketPath);
 
@@ -995,14 +1150,21 @@ function setupWebSocketUpgrade() {
         const fullPath = strippedPath + url.search;
 
         let httpRequest = `${req.method} ${fullPath} HTTP/1.1\r\n`;
+        const idHeaders = identityHeaders(req);
         for (const [key, value] of Object.entries(req.headers)) {
+          const lower = key.toLowerCase();
+          // Identity headers are re-emitted once below — skip to avoid the
+          // duplicated 'x-forest-device-id' (and never forward user-id twice).
+          if (lower === 'x-forest-device-id' || lower === 'x-forest-user-id') continue;
           if (Array.isArray(value)) {
             for (const v of value) httpRequest += `${key}: ${v}\r\n`;
           } else {
             httpRequest += `${key}: ${value}\r\n`;
           }
         }
-        if (req.forestDeviceId) httpRequest += `x-forest-device-id: ${req.forestDeviceId}\r\n`;
+        for (const [key, value] of Object.entries(idHeaders)) {
+          httpRequest += `${key}: ${value}\r\n`;
+        }
         httpRequest += '\r\n';
 
         componentSocket.write(httpRequest);
@@ -1056,7 +1218,12 @@ async function boot() {
     if (GIT_BACKUP_URL) {
       console.log('[boot] 🔄 Attempting to restore from git backup...');
       try {
-        await exec('git', ['clone', GIT_BACKUP_URL, '.'], { cwd: ROOT });
+        // 'git clone <url> .' fails into a non-empty ROOT (index.js already
+        // exists) — init + fetch + checkout works in the Docker layout too.
+        await exec('git', ['init', '-b', 'main'], { cwd: ROOT });
+        await exec('git', ['remote', 'add', 'backup', GIT_BACKUP_URL], { cwd: ROOT });
+        await exec('git', ['fetch', 'backup'], { cwd: ROOT });
+        await exec('git', ['checkout', '-f', '-B', 'main', 'backup/main'], { cwd: ROOT });
         console.log('[boot] ✅ Successfully restored from backup.');
       } catch (err) {
         console.error('[boot] ⚠️ Clone failed. Falling back to fresh init.', err.message);
@@ -1073,11 +1240,15 @@ async function boot() {
   watchDeviceMap();
 
   const entries = await readdir(ROOT, { withFileTypes: true });
+  const componentDirs = [];
   for (const entry of entries) {
     if (entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules" && entry.name !== "public") {
-      if (existsSync(join(ROOT, entry.name, "index.js"))) await swapComponent(entry.name);
+      if (existsSync(join(ROOT, entry.name, "index.js"))) componentDirs.push(entry.name);
     }
   }
+  // Components spawn concurrently — serial boot paid up to
+  // COMPONENT_BOOT_TIMEOUT_MS per component before listen.
+  await Promise.all(componentDirs.map(name => swapComponent(name)));
 
   if (GIT_BACKUP_URL) {
     console.log(`[backup] 🔄 Git backup enabled. Syncing every ${BACKUP_INTERVAL_MS / 60000} minutes.`);

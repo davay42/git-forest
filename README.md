@@ -88,7 +88,7 @@ Identity in git-forest is split into two distinct but related concerns: **Authen
 
 ### Layer 7: Authentication
 
-Every browser that visits the forest receives a signed cookie containing a `deviceId`:
+Every request that reaches a component arrives with a signed cookie containing a `deviceId` (static files, `/git`, and `/_forest/*` never issue cookies):
 
 ```
 forest_session = {deviceId}.{issuedAt}.{signature}
@@ -137,9 +137,9 @@ Components write files. They don't know Git exists. They don't know commits exis
 ```
 
 **The breath cycle:**
-- Every **5 seconds** during activity: check for changes, stage them, commit with a semantic message
-- After **5 minutes** of quiet: enter sleep mode, consolidate orphaned changes
-- After **1 hour** of deep quiet: enter deep sleep, prune reflog, repack Git objects
+- Every **20 seconds** during activity: check for changes, stage them, commit with a semantic message
+- After **2 minutes** of quiet: enter sleep mode, consolidate orphaned changes
+- After **10 minutes** of deep quiet: enter deep sleep, prune reflog, repack Git objects
 
 This is not a metaphor. It is literal. The kernel reads file paths and *understands* what happened:
 - `users/alice/payments.md` → `user alice payments`
@@ -492,9 +492,21 @@ mkdir my-forest && cd my-forest
 npx @davay/git-forest
 ```
 
-This initializes a Git repository, writes the deploy hooks, and starts the HTTP server on port 3000.
+This initializes a Git repository (writing a default `.gitignore` covering `.env*`, `users.json`, and `*.sock` if none exists), writes the deploy hooks, enforces append-only history on the origin, and starts the HTTP server on port 3000.
 
 > **Dormant by default:** without `GIT_SECRET` the forest is an anonymous local workspace — no autonomic commits, no `/git` endpoint. Set `GIT_SECRET` and the forest gets a name: it breathes (auto-commits, sleep consolidation, boot healing) and accepts push-to-deploy.
+
+### Internal Endpoints
+
+The kernel exposes three control endpoints under `/_forest/`:
+
+| Endpoint | Auth | Purpose |
+|----------|------|---------|
+| `GET /_forest/health` | none | Liveness probe — returns `OK` |
+| `POST /_forest/reload` | `x-forest-token` | Hot-reload components; optional `x-forest-changed-dirs: a,b` for targeted reloads. Concurrent reloads are queued, never dropped. |
+| `GET /_forest/status` | `x-forest-token` | JSON status: uptime, components, breath state, auth config |
+
+`RELOAD_TOKEN` (or `GIT_SECRET`) goes in the `x-forest-token` header. Invalid tokens are rate-limited per client IP alongside failed `/git` auth attempts.
 
 ### Commits Are Deploys
 
@@ -516,7 +528,9 @@ git push forest main
 
 The `post-receive` hook inspects the diff:
 - **Component update**: Triggers a targeted, zero-downtime hot-swap of the specific worker process
-- **Core update (`index.js`)**: Triggers a graceful container restart
+- **Core update (`index.js`)**: Syntax-checked first (`node --check` as ESM) — a broken core is *not* restarted, so a bad push can't brick the deploy channel. Valid core updates trigger a graceful container restart (`kill -TERM 1`).
+
+The `/git` origin enforces append-only history: `receive.denyNonFastForwards` and `receive.denyDeletes` are set at every boot, so force-pushes and branch deletions are rejected.
 
 ### Docker / Coolify
 
@@ -571,12 +585,30 @@ docker build -f Dockerfile.ant --build-arg ANT_TARGET=linux-x64-musl -t git-fore
 | `PORT` | `3000` | HTTP server port |
 | `GIT_SECRET` | (none) | Git identity — enables `/git` push-to-deploy AND autonomic breathing; unset = dormant |
 | `AUTH_SECRET` | (random) | HMAC key for device identity signing |
-| `GIT_BACKUP_URL` | (none) | Remote Git URL for backup pushes |
-| `FOREST_BREATH_MS` | `5000` | Breathing interval (milliseconds) |
-| `FOREST_SLEEP_AFTER_MS` | `300000` | Enter sleep after this quiet period |
-| `FOREST_DEEP_SLEEP_AFTER_MS` | `3600000` | Enter deep sleep after this quiet period |
+| `AUTH_COOKIE_NAME` | `forest_session` | Device identity cookie name |
+| `AUTH_MAX_AGE_DAYS` | `90` | Device cookie lifetime |
+| `AUTH_RENEWAL_WINDOW_DAYS` | `30` | Renew cookie when this close to expiry |
+| `TRUST_PROXY` | `0` | Trust `X-Forwarded-For` (uses the *rightmost* hop — set `1` behind Caddy/Traefik) |
+| `FRAME_ANCESTORS` | `'self' http://localhost:* https://localhost:*` | Space-separated origins allowed to embed the site (CSP `frame-ancestors`) |
+| `RELOAD_TOKEN` | (random) | Token for `POST /_forest/reload` and `GET /_forest/status` |
+| `GIT_BACKUP_URL` | (none) | Remote Git URL for periodic backup pushes |
+| `GIT_HTTP_BACKEND` | (auto-detected) | Path to `git-http-backend` binary |
+| `FOREST_BREATH_MS` | `20000` | Breathing interval (milliseconds) |
+| `FOREST_SLEEP_AFTER_MS` | `120000` | Enter sleep after this quiet period |
+| `FOREST_DEEP_SLEEP_AFTER_MS` | `600000` | Enter deep sleep after this quiet period |
+| `FOREST_RATE_LIMIT_MAX` | `5` | Max failed auth/token attempts per IP per window |
+| `FOREST_RATE_LIMIT_WINDOW_MS` | `60000` | Rate limit window (milliseconds) |
+| `FOREST_RATE_LIMIT_CLEANUP_MS` | `60000` | Stale rate-limit bucket sweep interval |
+| `FOREST_COMPONENT_BOOT_TIMEOUT_MS` | `15000` | Max wait for a component socket before giving up |
+| `FOREST_COMPONENT_RESTART_DELAY_MS` | `3000` | Delay before restarting a crashed component |
+| `FOREST_COMPONENT_CLEANUP_DELAY_MS` | `5000` | Grace period before unlinking a swapped-out socket |
+| `FOREST_COMPONENT_SIGKILL_MS` | `0` | SIGKILL old component after this grace (0 = never) |
+| `FOREST_PROXY_MAX_SOCKETS` | `128` | Max concurrent keep-alive sockets to components |
+| `FOREST_PROXY_TIMEOUT_MS` | `0` | Upstream component timeout (0 = off — set carefully, kills long-lived SSE/tunnels) |
+| `FOREST_BACKUP_INITIAL_DELAY_MS` | `10000` | Delay before first backup sync |
+| `FOREST_BACKUP_INTERVAL_MS` | `300000` | Backup sync interval |
+| `FOREST_SHUTDOWN_TIMEOUT_MS` | `5000` | Graceful shutdown drain timeout |
 | `FOREST_NODE_BIN` | `process.execPath` | Runtime binary used to spawn components |
-| `RELOAD_TOKEN` | (random) | Token for `POST /_forest/reload` |
 
 ---
 
@@ -586,24 +618,26 @@ docker build -f Dockerfile.ant --build-arg ANT_TARGET=linux-x64-musl -t git-fore
 
 1. **Autonomic Git Management**: The kernel breathes changes into Git history automatically. Components write files; the forest commits them. No race conditions, no lock files, no coordination overhead.
 
-2. **Strict Static Boundary**: The `public/` directory is physically isolated. Path traversal is mathematically blocked by the kernel's file serving logic.
+2. **Strict Static Boundary**: The `public/` directory is physically isolated. Path traversal is blocked twice — segment validation after URI decoding, plus a `realpath` containment check that rejects symlinks escaping `public/`. Dotfiles (`.env`, `.git`, `.DS_Store`) are refused by name.
 
-3. **Timing-Safe Auth**: `GIT_SECRET` and `AUTH_SECRET` are validated using `crypto.timingSafeEqual` to prevent timing attacks.
+3. **Timing-Safe Auth**: `GIT_SECRET`, `RELOAD_TOKEN`, and the device-cookie HMAC are all compared via `crypto.timingSafeEqual` (tokens are hash-normalized first, so wrong-length guesses compare cleanly instead of erroring). Failed `/git` auth and invalid `x-forest-token` guesses share a per-IP rate limiter; credential-less git probes don't count.
 
-4. **Hardened Swaps**: Syntax errors or boot timeouts in pushed code trigger a fallback to the previous working version. The kernel uses exponential backoff to verify socket readiness.
+4. **Hardened Swaps**: A component that fails socket readiness is killed before it ever enters the router — the previous version keeps serving. Core `index.js` pushes are syntax-checked in the `post-receive` hook before `kill -TERM 1`, so a broken core can't brick the deploy channel.
 
-5. **Self-Healing State**: On boot, the kernel auto-commits tracked file modifications to restore push-to-deploy capability, while ignoring untracked Soil to protect Git history.
+5. **Self-Healing State**: On boot, the kernel auto-commits tracked file modifications to restore push-to-deploy capability, while ignoring untracked Soil to protect Git history. `users.json` deletions clear the identity map; parse errors are logged and the last good map is kept.
 
-6. **Stateless Identity (FIP)**: Device identity is verified via HMAC-SHA256 at the edge. No session stores, no JWT bloat, no centralized user databases.
+6. **Stateless Identity (FIP)**: Device identity is an HMAC-SHA256-signed httpOnly cookie verified at the edge — no session stores, no JWTs. Identity is only resolved for requests that actually reach a component; static files, `/git`, and `/_forest/*` never issue cookies. Kernel and component `Set-Cookie` headers are merged, not clobbered.
 
-7. **Filesystem Mycelium**: User identity flows through the kernel's in-memory map, fed by atomic writes to `/users.json`. Zero network overhead for identity resolution.
+7. **Filesystem Mycelium**: User identity flows through the kernel's in-memory map, fed by `fs.watch` on `/users.json`. Zero network overhead for identity resolution — and the same `identityHeaders()` feeds both the HTTP proxy and WebSocket upgrades.
 
 ### The Threat Model
 
+Be honest about what the membrane is: Unix sockets route and isolate *processes*, but components are **authored, trusted code** — they run as the same user with the full environment (including `GIT_SECRET`, `AUTH_SECRET`, `RELOAD_TOKEN`). The kernel's protections defend the *edge* — anonymous internet traffic, brute-force, traversal, deploy accidents — not you from your own components.
+
 git-forest assumes:
 - **You own the container**: Physical or virtual access means full control (as it should be)
-- **The network is hostile**: All external input is validated, all secrets are timing-safe
-- **Components are untrusted**: Each component runs in its own process, isolated by Unix sockets
+- **The network is hostile**: All external input is validated, auth is timing-safe and rate-limited, the git origin is append-only
+- **Components are yours**: Write them like you write your own code — they can read anything you can
 - **Git is the source of truth**: If the filesystem is corrupted, Git history can restore it
 
 ---
