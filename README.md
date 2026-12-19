@@ -55,7 +55,7 @@ Every byte in a git-forest belongs to one of three substances. The `.gitignore` 
 
 | Substance | Metaphor | Persistence | Examples |
 |-----------|----------|-------------|----------|
-| **Code** | The tree's DNA | Versioned in Git | `index.js`, `public/styles.css` |
+| **Code** | The tree's DNA | Versioned in Git | `index.js`, `public/forest-styles.css` |
 | **Knowledge** | The tree's rings | Versioned in Git | `catalog/offers.md`, `content/**/*.md` |
 | **Soil** | The nutrients | Ephemeral, ignored | `users.json`, `sessions/`, `votes.jsonl` |
 
@@ -545,7 +545,7 @@ ENTRYPOINT ["sh", "-c", "\
 "]
 ```
 
-The seed includes `public/` (the shared `mdld-parse.js` engine and `styles.css` every template expects) but deliberately not `templates/` — they live at `/opt/git-forest-templates` inside the image, since every top-level directory with an `index.js` auto-mounts. Copy one in when you want it:
+The seed includes `public/` (the shared `mdld-parse.js` engine and `forest-styles.css` every template expects) but deliberately not `templates/` — they live at `/opt/git-forest-templates` inside the image, since every top-level directory with an `index.js` auto-mounts. Copy one in when you want it:
 
 ```bash
 docker cp container:/opt/git-forest-templates/video /app/video   # then commit or reload

@@ -133,7 +133,7 @@ function renderPage(messages, report) {
     `<div class="msg ${m.role}"><b>${esc(m.author)}</b> <small>${esc(m.time || '')}</small><p>${esc(m.content)}</p></div>`
   ).join('\n');
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>llm-chat</title>
-<link rel="icon" href="data:,"><link rel="stylesheet" href="/styles.css">
+<link rel="icon" href="data:,"><link rel="stylesheet" href="/forest-styles.css">
 <style>
   main { max-width: 720px; }
   .msg { margin: .75rem 0; padding: .75rem 1rem; border-radius: 10px; background: var(--surface); }

@@ -5,7 +5,7 @@
 //   GET /            → chronological index (newest first)
 //   GET /{slug}      → post rendered with mdld-parse render()
 //   GET /{slug}.md   → the same post, explicit form
-//   GET /styles.css  → passthrough of public/styles.css (keeps subdomain routing styled)
+//   GET /forest-styles.css  → passthrough of public/forest-styles.css (keeps subdomain routing styled)
 //
 // Post dates resolve in forest order:
 //   1. a semantic date inside the document (literal on *created|date|published|generatedAtTime)
@@ -118,7 +118,7 @@ function page(title, body) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
-<link rel="stylesheet" href="./styles.css">
+<link rel="stylesheet" href="./forest-styles.css">
 </head>
 <body>
 <p><a href="./">← ${BLOG_TITLE}</a></p>
@@ -155,8 +155,8 @@ const server = createServer(async (req, res) => {
     }
 
     // passthrough so subdomain routing (blog.forest.example) finds styles too
-    if (url.pathname === '/styles.css') {
-      try { return send(res, 200, await readFile(join(ROOT, 'public', 'styles.css'), 'utf8'), 'text/css; charset=utf-8'); }
+    if (url.pathname === '/forest-styles.css') {
+      try { return send(res, 200, await readFile(join(ROOT, 'public', 'forest-styles.css'), 'utf8'), 'text/css; charset=utf-8'); }
       catch { return notFound(res); }
     }
 

@@ -555,7 +555,7 @@ function renderUploadPage() {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>📤 Upload Video</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/forest-styles.css">
   <style>
     .upload-form { max-width: 560px; margin: 0 auto; }
     .file-info { margin: 1rem 0; padding: 0.75rem; background: var(--surface); border-radius: 8px; font-size: 0.9rem; color: var(--fg-muted); }
@@ -812,7 +812,7 @@ function renderLibraryPage(libraryContent, isAdmin) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>🎬 Video Library</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/forest-styles.css">
   <style>
     .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 2rem; }
     .empty { color: var(--fg-muted); font-style: italic; }
@@ -854,7 +854,7 @@ function renderPlayerPage(videoHash, video) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${video.label || 'Video'}</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/forest-styles.css">
   <style>
     .player-container { max-width: 900px; margin: 0 auto; }
     video { width: 100%; border-radius: 12px; background: #000; }
@@ -896,7 +896,7 @@ function renderEmbedPage(videoHash, video) {
 
   return `<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/forest-styles.css">
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { background: #000; overflow: hidden; width: 100vw; height: 100vh; }

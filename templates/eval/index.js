@@ -75,7 +75,7 @@ function renderReport(results) {
   return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>eval — forest evaluation</title>
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/forest-styles.css">
 <style>
   .doc { margin: 2rem 0; padding: 1.25rem; background: var(--surface); border-radius: 12px; }
   .doc h2 small { color: var(--fg-muted); font-weight: 400; font-size: 0.8rem; }
