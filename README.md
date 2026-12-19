@@ -69,6 +69,8 @@ The `users.json` file at the forest root is the primary example of Soil. It is a
 
 **Why it is ignored:** `users.json` is derivable. On boot, any user-managing component can scan its semantic profile files and reconstruct the mapping. If the file is lost, it is rebuilt. If it is edited manually, it is respected. It is soil — the fertile medium in which identity coordination happens, not the knowledge itself.
 
+**The write contract:** every writer must write atomically — `writeFile` to a temp path, then `rename` over `users.json` (see `syncStateFile` in the user component below). The kernel tolerates torn reads (a parse error keeps the last good map), but atomic writes are what make concurrent components safe.
+
 This is why most forest `.gitignore` files include a broad `*.json` pattern. JSON happens to be the most efficient format for temporary shared state — not because we encourage it, but because we acknowledge its inevitable presence as part of a living ecosystem. When components need to coordinate quickly, they reach for the soil. When they need to remember, they reach for MD-LD.
 
 ### The Ground Cover: `public/`

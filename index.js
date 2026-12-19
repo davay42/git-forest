@@ -9,6 +9,8 @@ import crypto from "node:crypto";
 import net from "node:net";
 
 const exec = promisify(execFile);
+const git = (args, opts = {}) => exec('git', args, { cwd: ROOT, ...opts });
+const ignore = () => { };
 
 // ─── CONFIGURATION ─────────────────────────────────────────────────────────
 const PORT = parseInt(process.env.PORT) || 3000;
@@ -76,6 +78,7 @@ const GIT_HTTP_BACKEND = discoverGitBackend();
 
 // ─── STATE ──────────────────────────────────────────────────────────────────
 const MIME = { ".html": "text/html", ".css": "text/css", ".js": "application/javascript", ".json": "application/json", ".md": "text/markdown", ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".ico": "image/x-icon" };
+const BLOCKED_STATIC = new Set(['.git', '.env', '.env.local', '.env.production', '.DS_Store']);
 const proxyAgent = new Agent({ keepAlive: true, maxSockets: PROXY_MAX_SOCKETS });
 const components = new Map();
 const deviceUserMap = new Map();
@@ -97,20 +100,20 @@ function startBreathing() {
     const quiet = Date.now() - lastActivity;
 
     try {
-      const { stdout: dirty } = await exec('git', ['status', '--porcelain'], { cwd: ROOT });
+      const { stdout: dirty } = await git(['status', '--porcelain']);
 
       if (dirty.trim()) {
         sleepState = 'awake';
         lastActivity = Date.now();
         breathCount++;
 
-        await exec('git', ['add', '-A'], { cwd: ROOT });
-        const { stdout: staged } = await exec('git', ['diff', '--staged', '--name-only'], { cwd: ROOT });
+        await git(['add', '-A']);
+        const { stdout: staged } = await git(['diff', '--staged', '--name-only']);
         const files = staged.trim().split('\n').filter(Boolean);
         if (files.length === 0) return;
 
         const message = describeBreath(files);
-        await exec('git', ['commit', '-m', message], { cwd: ROOT, env: AUTONOMIC_GIT_ENV });
+        await git(['commit', '-m', message], { env: AUTONOMIC_GIT_ENV });
         commitCount++;
         console.log(`[breath] 🌬️ ${message}`);
       }
@@ -171,20 +174,20 @@ async function introspect(isDeep) {
   console.log(`[introspect] ${state} | Uptime: ${uptimeMin}m | Breaths: ${breathCount} | Commits: ${commitCount} | Components: ${active}`);
 
   try {
-    const { stdout } = await exec('git', ['status', '--porcelain'], { cwd: ROOT });
+    const { stdout } = await git(['status', '--porcelain']);
     if (stdout.trim()) {
-      await exec('git', ['add', '-A'], { cwd: ROOT });
-      await exec('git', ['commit', '-m', 'chore: sleep consolidation'], { cwd: ROOT, env: AUTONOMIC_GIT_ENV });
+      await git(['add', '-A']);
+      await git(['commit', '-m', 'chore: sleep consolidation'], { env: AUTONOMIC_GIT_ENV });
       console.log('[introspect] 🧹 Consolidated orphaned changes');
     }
   } catch { }
 
-  await exec('git', ['gc', '--auto'], { cwd: ROOT }).catch(() => { });
+  await git(['gc', '--auto']).catch(ignore);
   if (GIT_BACKUP_URL) await syncToBackup();
 
   if (isDeep) {
-    await exec('git', ['reflog', 'expire', '--expire=30.days.ago', '--all'], { cwd: ROOT }).catch(() => { });
-    await exec('git', ['repack', '-a', '-d'], { cwd: ROOT }).catch(() => { });
+    await git(['reflog', 'expire', '--expire=30.days.ago', '--all']).catch(ignore);
+    await git(['repack', '-a', '-d']).catch(ignore);
     console.log('[introspect] 🧹 Deep maintenance complete');
   }
 
@@ -210,7 +213,12 @@ function secretEq(a, b) {
 }
 
 function isValidInternalToken(token) {
-  return !!token && (secretEq(token, RELOAD_TOKEN) || (!!GIT_SECRET && secretEq(token, GIT_SECRET)));
+  if (!token) return false;
+  // Evaluate both comparisons unconditionally — short-circuiting would leak
+  // which secret matched via timing.
+  const a = secretEq(token, RELOAD_TOKEN);
+  const b = !!GIT_SECRET && secretEq(token, GIT_SECRET);
+  return a || b;
 }
 
 const authBuckets = new Map();
@@ -257,6 +265,11 @@ function addSecurityHeaders(res) {
   res.setHeader('Content-Security-Policy', `frame-ancestors ${FRAME_ANCESTOR_ORIGINS.join(' ')}`);
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 }
+
+const text = (res, code, msg = '', headers = {}) => {
+  res.writeHead(code, { 'Content-Type': 'text/plain', ...headers });
+  res.end(msg);
+};
 
 // ─── IDENTITY KERNEL (FIP) ──────────────────────────────────────────────────
 function signDevice(deviceId, issuedAt) {
@@ -325,6 +338,24 @@ function identityHeaders(req) {
   return headers;
 }
 
+// Client-supplied identity/internal headers are only honored for callers
+// presenting a valid internal token — everyone else's are dropped.
+function stripInternalHeaders(req) {
+  delete req.headers['x-forest-device-id'];
+  delete req.headers['x-forest-token'];
+  delete req.headers['x-forest-user-id'];
+}
+
+// Shared by the HTTP proxy and WS upgrade so the two transports can't drift.
+function applyIdentity(req, res, isInternalCall) {
+  if (!isInternalCall) {
+    processIdentity(req, res);
+    if (req.forestDeviceId) req.headers['x-forest-device-id'] = req.forestDeviceId;
+  } else if (req.headers['x-forest-device-id']) {
+    req.forestDeviceId = req.headers['x-forest-device-id'];
+  }
+}
+
 // ─── DEVICE-USER MAP (File-based with fs.watch) ─────────────────────────────
 function loadDeviceMap() {
   try {
@@ -386,7 +417,7 @@ async function swapComponent(name) {
   const socketPath = `/tmp/forest-${name}-${Date.now()}.sock`;
   const scriptPath = join(ROOT, name, "index.js");
 
-  await unlink(socketPath).catch(() => { });
+  await unlink(socketPath).catch(ignore);
   console.log(`[sync] 🌱 Starting /${name}...`);
 
   const runtime = process.env.FOREST_NODE_BIN || process.execPath || "node";
@@ -427,7 +458,7 @@ async function swapComponent(name) {
 
   if (oldComponent) {
     oldComponent.proc.kill("SIGTERM");
-    setTimeout(() => unlink(oldComponent.socketPath).catch(() => { }), COMPONENT_CLEANUP_DELAY_MS);
+    setTimeout(() => unlink(oldComponent.socketPath).catch(ignore), COMPONENT_CLEANUP_DELAY_MS);
     if (COMPONENT_SIGKILL_MS > 0) {
       setTimeout(() => { try { oldComponent.proc.kill("SIGKILL"); } catch { } }, COMPONENT_SIGKILL_MS);
     }
@@ -438,7 +469,7 @@ function killComponent(name) {
   const component = components.get(name);
   if (component) {
     component.proc.kill("SIGTERM");
-    setTimeout(() => unlink(component.socketPath).catch(() => { }), COMPONENT_CLEANUP_DELAY_MS);
+    setTimeout(() => unlink(component.socketPath).catch(ignore), COMPONENT_CLEANUP_DELAY_MS);
   }
 }
 
@@ -453,48 +484,25 @@ async function serveStatic(req, res, url) {
   try {
     decoded = decodeURIComponent(url.pathname);
   } catch {
-    res.writeHead(400);
-    return res.end("Bad Request");
+    return text(res, 400, 'Bad Request');
   }
   // Reject traversal segments after decoding — catches ..%2f, %2e%2e%2f, etc.
   const segments = decoded.split('/').filter(Boolean);
-  if (segments.some(s => s === '..' || s === '.' || s.includes('\\'))) {
-    res.writeHead(403);
-    return res.end("Forbidden");
-  }
-  const safePath = segments.join('/');
-  const filePath = join(PUBLIC_DIR, safePath);
-
-  // Boundary check with trailing separator — no prefix-sibling bypass
-  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + '/')) {
-    res.writeHead(403);
-    return res.end("Forbidden");
-  }
-
-  const relPath = filePath.slice(PUBLIC_DIR.length);
-  const blockedNames = ['.git', '.env', '.env.local', '.env.production', '.DS_Store'];
-  const parts = relPath.split('/');
-  if (parts.some(p => blockedNames.includes(p))) {
-    res.writeHead(403);
-    return res.end("Forbidden");
-  }
+  const filePath = join(PUBLIC_DIR, segments.join('/'));
+  const forbidden =
+    segments.some(s => s === '..' || s === '.' || s.includes('\\')) ||
+    (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + '/')) ||
+    filePath.slice(PUBLIC_DIR.length).split('/').some(p => BLOCKED_STATIC.has(p));
+  if (forbidden) return text(res, 403, 'Forbidden');
 
   try {
     const stats = await stat(filePath);
-    let finalPath = filePath;
-    if (stats.isDirectory()) {
-      finalPath = join(filePath, 'index.html');
-    }
+    const finalPath = stats.isDirectory() ? join(filePath, 'index.html') : filePath;
     const realFile = await realpath(finalPath);
     const realRoot = await getPublicRealPath();
-    if (realFile !== realRoot && !realFile.startsWith(realRoot + '/')) {
-      res.writeHead(403);
-      return res.end("Forbidden");
-    }
-    finalPath = realFile;
-    const content = await readFile(finalPath);
-    const type = MIME[extname(finalPath)] || "application/octet-stream";
-    res.writeHead(200, { "Content-Type": `${type}; charset=utf-8` });
+    if (realFile !== realRoot && !realFile.startsWith(realRoot + '/')) return text(res, 403, 'Forbidden');
+    const content = await readFile(realFile);
+    res.writeHead(200, { "Content-Type": `${MIME[extname(realFile)] || "application/octet-stream"}; charset=utf-8` });
     res.end(content);
   } catch {
     if (url.pathname === '/' || url.pathname === '/index.html') {
@@ -508,8 +516,7 @@ async function serveStatic(req, res, url) {
         <ul style="list-style:none;padding:0;">${[...components.keys()].map(c => `<li><a href="/${c}" style="color:#2563eb;">/${c}</a></li>`).join('') || '<li style="color:#9ca3af;">None yet. Create a directory with an index.js to start.</li>'}</ul>
       </body></html>`);
     }
-    res.writeHead(404);
-    res.end("Not Found");
+    return text(res, 404, 'Not Found');
   }
 }
 
@@ -518,8 +525,7 @@ function checkGitAuth(req, res, ip) {
   if (!GIT_SECRET) return "git-user";
 
   if (isRateLimited(ip)) {
-    res.writeHead(429, { "Content-Type": "text/plain" });
-    res.end("Too many failed attempts. Try again later.");
+    text(res, 429, 'Too many failed attempts. Try again later.');
     return null;
   }
 
@@ -527,8 +533,7 @@ function checkGitAuth(req, res, ip) {
   if (!auth || !auth.startsWith("Basic ")) {
     // Credential-less probes are normal git client behavior — never count
     // them as failures (counting them caused shared-IP lockouts).
-    res.writeHead(401, { "WWW-Authenticate": "Basic realm=\"git-forest\"" });
-    res.end("Unauthorized");
+    text(res, 401, 'Unauthorized', { 'WWW-Authenticate': 'Basic realm="git-forest"' });
     return null;
   }
 
@@ -540,8 +545,7 @@ function checkGitAuth(req, res, ip) {
 
   if (!password || !timingSafeEqual(password, GIT_SECRET)) {
     recordFailedAuth(ip);
-    res.writeHead(403, { "Content-Type": "text/plain" });
-    res.end("Forbidden");
+    text(res, 403, 'Forbidden');
     return null;
   }
   return user || "git-user";
@@ -567,8 +571,8 @@ function handleGit(req, res, ip, url) {
   const git = spawn(GIT_HTTP_BACKEND, [], { env });
   git.on("error", (err) => {
     console.error("[git] backend spawn failed:", err.message);
-    if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain" });
-    res.end("Git backend unavailable");
+    if (!res.headersSent) text(res, 502, 'Git backend unavailable');
+    else res.end();
   });
   res.on("close", () => { try { git.kill(); } catch { } });
   if (req.method === "POST") {
@@ -605,8 +609,7 @@ function handleGit(req, res, ip, url) {
   git.stderr.on("data", d => console.error(`[git stderr] ${d.toString().trim()}`));
   git.on("close", (code) => {
     if (!res.headersSent) {
-      res.writeHead(code === 0 ? 200 : 502, { "Content-Type": "text/plain" });
-      res.end(code === 0 ? "" : "Git backend error");
+      text(res, code === 0 ? 200 : 502, code === 0 ? "" : "Git backend error");
       return;
     }
     res.end();
@@ -647,7 +650,11 @@ function rawProxyToComponent(req, res, component, strippedUrl, headers) {
   res.on("close", () => { if (!res.writableFinished) sock.destroy(); });
   // Connection: close upstream — the proxy ends res when the socket closes,
   // so keep-alive would leave fetch() hanging forever.
-  const fwd = Object.entries(headers).filter(([k]) => k.toLowerCase() !== 'connection');
+  // Raw socket writes bypass node's header sanitization — a CRLF in any
+  // value would be request smuggling against the component. Drop them.
+  const clean = (v) => !/[\r\n\0]/.test(String(v));
+  const fwd = Object.entries(headers).filter(([k, v]) =>
+    k.toLowerCase() !== 'connection' && clean(k) && clean(v));
   const head = [`${req.method} ${strippedUrl} HTTP/1.1`, `Host: forest`, ...fwd.map(([k, v]) => `${k}: ${v}`), "Connection: close", "", ""].join("\r\n");
   let buf = Buffer.alloc(0), headersSent = false;
 
@@ -674,18 +681,15 @@ function rawProxyToComponent(req, res, component, strippedUrl, headers) {
     res.write(buf.subarray(end + 4));
   });
   sock.on("error", () => {
-    if (!headersSent) res.writeHead(502);
-    res.end("Component unavailable");
+    if (!headersSent) text(res, 502, 'Component unavailable');
+    else res.end();
   });
   sock.on("close", () => res.end());
 }
 
 function proxyToComponent(req, res, segment, isSubdomain = false, url = null) {
   const component = components.get(segment);
-  if (!component) {
-    res.writeHead(502);
-    return res.end("Component unavailable");
-  }
+  if (!component) return text(res, 502, 'Component unavailable');
 
   // Forward the path we actually routed on (normalized), not the raw req.url —
   // otherwise '/./blog/x' reaches the component as a different path than routed.
@@ -730,8 +734,8 @@ function proxyToComponent(req, res, segment, isSubdomain = false, url = null) {
   }
   res.on("close", () => { if (!res.writableFinished) proxyReq.destroy(); });
   proxyReq.on("error", () => {
-    if (!res.headersSent) res.writeHead(502);
-    res.end("Component unavailable");
+    if (!res.headersSent) text(res, 502, 'Component unavailable');
+    else res.end();
   });
   req.pipe(proxyReq);
 }
@@ -742,14 +746,14 @@ async function syncToBackup() {
 
   try {
     try {
-      await exec('git', ['remote', 'get-url', 'backup'], { cwd: ROOT });
+      await git(['remote', 'get-url', 'backup']);
     } catch {
-      await exec('git', ['remote', 'add', 'backup', GIT_BACKUP_URL], { cwd: ROOT });
+      await git(['remote', 'add', 'backup', GIT_BACKUP_URL]);
     }
 
     let needsPush = true;
     try {
-      const { stdout: count } = await exec('git', ['rev-list', '--count', 'backup/main..main'], { cwd: ROOT });
+      const { stdout: count } = await git(['rev-list', '--count', 'backup/main..main']);
       if (parseInt(count.trim(), 10) === 0) {
         needsPush = false;
       }
@@ -760,11 +764,79 @@ async function syncToBackup() {
     if (!needsPush) return;
 
     console.log(`[backup] 🔄 New commits detected. Pushing to backup...`);
-    await exec('git', ['push', '--set-upstream', 'backup', 'main'], { cwd: ROOT });
+    await git(['push', '--set-upstream', 'backup', 'main']);
     console.log('[backup] ✅ Synced to backup');
   } catch (err) {
     console.error('[backup] ⚠️ Sync failed:', err.stderr || err.message);
   }
+}
+
+// ─── INTERNAL ENDPOINTS (/_forest/*) ────────────────────────────────────────
+// Health is public; reload and status re-check the internal token here so the
+// gate can't be bypassed by reaching this block through another route.
+// Returns true when the request was handled.
+function handleInternalEndpoints(req, res, path, isInternalCall) {
+  if (path === "/_forest/health" && req.method === "GET") {
+    text(res, 200, "OK");
+    return true;
+  }
+
+  if (path === "/_forest/reload" && req.method === "POST") {
+    if (!isInternalCall) {
+      text(res, 403, "Forbidden: Invalid reload token");
+      return true;
+    }
+
+    const changedDirsHeader = req.headers['x-forest-changed-dirs'];
+    const targetComponents = changedDirsHeader
+      ? changedDirsHeader.split(',').map(d => d.trim()).filter(d => d.length > 0)
+      : null;
+
+    performReload(targetComponents).catch(err => console.error("[sync] Async reload failed:", err));
+    text(res, 200, "Reload triggered");
+    return true;
+  }
+
+  if (path === "/_forest/status" && req.method === "GET") {
+    if (!isInternalCall) {
+      text(res, 403, "Forbidden: Invalid status token");
+      return true;
+    }
+
+    const uptime = Date.now() - startTime;
+    const componentInfo = {};
+    for (const [name, component] of components) {
+      const componentUptime = component.startTime ? Date.now() - component.startTime : 0;
+      componentInfo[name] = {
+        socketPath: component.socketPath,
+        pid: component.proc.pid,
+        uptime_ms: componentUptime,
+        uptime_human: `${Math.floor(componentUptime / 60000)}m ${Math.floor((componentUptime % 60000) / 1000)}s`
+      };
+    }
+
+    const status = {
+      status: "healthy",
+      uptime,
+      uptime_human: `${Math.floor(uptime / 60000)}m ${Math.floor((uptime % 60000) / 1000)}s`,
+      port: PORT,
+      components: componentInfo,
+      component_count: components.size,
+      git_auth_enabled: !!GIT_SECRET,
+      proxy_trust_enabled: TRUST_PROXY,
+      git_http_backend: GIT_HTTP_BACKEND,
+      is_reloading: isReloading,
+      breath_state: sleepState,
+      breath_count: breathCount,
+      commit_count: commitCount,
+      device_user_mappings: deviceUserMap.size
+    };
+
+    text(res, 200, JSON.stringify(status, null, 2), { 'Content-Type': 'application/json' });
+    return true;
+  }
+
+  return false;
 }
 
 // ─── HTTP SERVER ────────────────────────────────────────────────────────────
@@ -784,17 +856,13 @@ const server = createServer(async (req, res) => {
     // reload/status endpoints are a guessing oracle.
     if (internalToken && !isInternalCall) {
       if (isRateLimited(clientIp())) {
-        res.writeHead(429, { "Content-Type": "text/plain" });
-        return res.end("Too many failed attempts. Try again later.");
+        text(res, 429, 'Too many failed attempts. Try again later.');
+        return;
       }
       recordFailedAuth(clientIp());
     }
 
-    if (!isInternalCall) {
-      delete req.headers['x-forest-device-id'];
-      delete req.headers['x-forest-token'];
-      delete req.headers['x-forest-user-id'];
-    }
+    if (!isInternalCall) stripInternalHeaders(req);
 
     // Identity is only consumed by the component proxy — static files, /git
     // and /_forest/* never pay for HMAC verification or cookie issuance.
@@ -802,12 +870,7 @@ const server = createServer(async (req, res) => {
     const ensureIdentity = () => {
       if (identityDone) return;
       identityDone = true;
-      if (!isInternalCall) {
-        processIdentity(req, res);
-        if (req.forestDeviceId) req.headers['x-forest-device-id'] = req.forestDeviceId;
-      } else if (req.headers['x-forest-device-id']) {
-        req.forestDeviceId = req.headers['x-forest-device-id'];
-      }
+      applyIdentity(req, res, isInternalCall);
     };
 
     const host = (req.headers.host || '').split(':')[0];
@@ -819,76 +882,12 @@ const server = createServer(async (req, res) => {
       return proxyToComponent(req, res, subdomain, true, url);
     }
 
-    if (path === "/_forest/health" && req.method === "GET") {
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      return res.end("OK");
-    }
-
-    if (path === "/_forest/reload" && req.method === "POST") {
-      if (!isInternalCall) {
-        res.writeHead(403, { "Content-Type": "text/plain" });
-        return res.end("Forbidden: Invalid reload token");
-      }
-
-      const changedDirsHeader = req.headers['x-forest-changed-dirs'];
-      let targetComponents = null;
-
-      if (changedDirsHeader) {
-        targetComponents = changedDirsHeader.split(',').map(d => d.trim()).filter(d => d.length > 0);
-      }
-
-      performReload(targetComponents).catch(err => console.error("[sync] Async reload failed:", err));
-
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      return res.end("Reload triggered");
-    }
-
-    if (path === "/_forest/status" && req.method === "GET") {
-      if (!isInternalCall) {
-        res.writeHead(403, { "Content-Type": "text/plain" });
-        return res.end("Forbidden: Invalid status token");
-      }
-
-      const uptime = Date.now() - startTime;
-      const componentInfo = {};
-      for (const [name, component] of components) {
-        const componentUptime = component.startTime ? Date.now() - component.startTime : 0;
-        componentInfo[name] = {
-          socketPath: component.socketPath,
-          pid: component.proc.pid,
-          uptime_ms: componentUptime,
-          uptime_human: `${Math.floor(componentUptime / 60000)}m ${Math.floor((componentUptime % 60000) / 1000)}s`
-        };
-      }
-
-      const status = {
-        status: "healthy",
-        uptime: uptime,
-        uptime_human: `${Math.floor(uptime / 60000)}m ${Math.floor((uptime % 60000) / 1000)}s`,
-        port: PORT,
-        components: componentInfo,
-        component_count: components.size,
-        git_auth_enabled: !!GIT_SECRET,
-        proxy_trust_enabled: TRUST_PROXY,
-        git_http_backend: GIT_HTTP_BACKEND,
-        is_reloading: isReloading,
-        breath_state: sleepState,
-        breath_count: breathCount,
-        commit_count: commitCount,
-        device_user_mappings: deviceUserMap.size
-      };
-
-      res.writeHead(200, { "Content-Type": "application/json" });
-      return res.end(JSON.stringify(status, null, 2));
-    }
+    if (handleInternalEndpoints(req, res, path, isInternalCall)) return;
 
     // Exact prefix match — '/github.png' or '/git-notes/...' must not be
     // swallowed by the git backend.
     if (path === "/git" || path.startsWith("/git/")) {
-      if (!GIT_SECRET) {
-        res.writeHead(404, { "Content-Type": "text/plain" });
-        return res.end("Not Found");
-      }
+      if (!GIT_SECRET) return text(res, 404, 'Not Found');
       return handleGit(req, res, clientIp(), url);
     }
 
@@ -905,10 +904,19 @@ const server = createServer(async (req, res) => {
     await serveStatic(req, res, url);
   } catch (err) {
     console.error("[core] Unhandled error:", err);
-    if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/plain" });
-    res.end("Internal Server Error");
+    if (!res.headersSent) text(res, 500, "Internal Server Error");
+    else res.end();
   }
 });
+
+// Top-level dirs (not dotdirs, node_modules, public) that contain an
+// index.js are the forest's components.
+async function findComponentDirs() {
+  const entries = await readdir(ROOT, { withFileTypes: true });
+  return entries
+    .filter(e => e.isDirectory() && !e.name.startsWith('.') && e.name !== 'node_modules' && e.name !== 'public' && existsSync(join(ROOT, e.name, 'index.js')))
+    .map(e => e.name);
+}
 
 // ─── RELOAD MANAGER ────────────────────────────────────────────────────────
 // A reload that arrives while one is in flight is merged into a pending
@@ -932,19 +940,10 @@ async function performReload(targetComponents = null) {
   console.log(`[sync] 🔄 Performing reload${targetMsg}...`);
 
   try {
-    const entries = await readdir(ROOT, { withFileTypes: true });
-    const newFolders = new Set();
-
-    for (const entry of entries) {
-      if (entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules" && entry.name !== "public") {
-        if (existsSync(join(ROOT, entry.name, "index.js"))) {
-          newFolders.add(entry.name);
-
-          if (!targetComponents || targetComponents.includes(entry.name)) {
-            await swapComponent(entry.name);
-          }
-        }
-      }
+    const names = await findComponentDirs();
+    const newFolders = new Set(names);
+    for (const name of names) {
+      if (!targetComponents || targetComponents.includes(name)) await swapComponent(name);
     }
 
     for (const name of components.keys()) {
@@ -972,16 +971,25 @@ async function performReload(targetComponents = null) {
 function gracefulShutdown(signal) {
   console.log(`[core] ⏹️ Received ${signal}. Closing HTTP server gracefully...`);
 
-  for (const [name, component] of components) {
-    component.proc.kill("SIGTERM");
-    unlink(component.socketPath).catch(() => { });
-  }
+  const killAll = () => {
+    for (const [name, component] of components) {
+      component.proc.kill("SIGTERM");
+      unlink(component.socketPath).catch(ignore);
+    }
+  };
 
   server.close(() => {
+    killAll();
     console.log('[core] ✅ Active connections finished. Exiting.');
     process.exit(0);
   });
-  setTimeout(() => process.exit(1), SHUTDOWN_TIMEOUT_MS).unref();
+
+  // Give in-flight proxied requests a moment to finish before asking
+  // components to drain — SIGTERM'd components close their own listeners
+  // gracefully, but only if they get the chance.
+  const drain = setTimeout(killAll, Math.min(1000, SHUTDOWN_TIMEOUT_MS));
+  drain.unref();
+  setTimeout(() => { killAll(); process.exit(1); }, SHUTDOWN_TIMEOUT_MS).unref();
 }
 
 process.on("SIGHUP", () => performReload());
@@ -1059,8 +1067,8 @@ fi
 
   // Append-only history on the /git origin — blocks force-push and branch
   // deletion.
-  await exec('git', ['config', 'receive.denyNonFastForwards', 'true'], { cwd: ROOT }).catch(() => { });
-  await exec('git', ['config', 'receive.denyDeletes', 'true'], { cwd: ROOT }).catch(() => { });
+  await git(['config', 'receive.denyNonFastForwards', 'true']).catch(ignore);
+  await git(['config', 'receive.denyDeletes', 'true']).catch(ignore);
   console.log('[boot] 🛡️  Git receive: non-fast-forward and delete denied');
 }
 
@@ -1068,10 +1076,10 @@ fi
 async function freshInit() {
   console.log('[boot] 🌱 Initializing fresh Git repository...');
   try {
-    await exec('git', ['init', '-b', 'main'], { cwd: ROOT });
-    await exec('git', ['config', 'user.email', 'forest@local'], { cwd: ROOT });
-    await exec('git', ['config', 'user.name', 'Forest Server'], { cwd: ROOT });
-    await exec('git', ['config', 'receive.denyCurrentBranch', 'updateInstead'], { cwd: ROOT });
+    await git(['init', '-b', 'main']);
+    await git(['config', 'user.email', 'forest@local']);
+    await git(['config', 'user.name', 'Forest Server']);
+    await git(['config', 'receive.denyCurrentBranch', 'updateInstead']);
     if (!existsSync(join(ROOT, '.gitignore'))) {
       await writeFile(join(ROOT, '.gitignore'),
         '# git-forest soil — never commit secrets or runtime state\n' +
@@ -1079,11 +1087,11 @@ async function freshInit() {
         { mode: 0o644 });
       console.log('[boot] 📄 Wrote default .gitignore');
     }
-    await exec('git', ['add', '.'], { cwd: ROOT });
+    await git(['add', '.']);
 
-    const { stdout: staged } = await exec('git', ['diff', '--staged', '--name-only'], { cwd: ROOT });
+    const { stdout: staged } = await git(['diff', '--staged', '--name-only']);
     if (staged.trim()) {
-      await exec('git', ['commit', '-m', 'chore: initial forest seed'], { cwd: ROOT, env: AUTONOMIC_GIT_ENV });
+      await git(['commit', '-m', 'chore: initial forest seed'], { env: AUTONOMIC_GIT_ENV });
       console.log('[boot] ✅ Initial files committed to Git.');
     }
     console.log('[boot] ✅ Git repository initialized and configured.');
@@ -1095,15 +1103,15 @@ async function freshInit() {
 // ─── SELF-HEALING ───────────────────────────────────────────────────────────
 async function healGitState() {
   try {
-    const { stdout: status } = await exec('git', ['status', '--porcelain'], { cwd: ROOT });
+    const { stdout: status } = await git(['status', '--porcelain']);
 
     if (status.trim()) {
       console.log('[boot] 🩹 Dirty Git state detected. Healing...');
-      await exec('git', ['add', '-u'], { cwd: ROOT });
+      await git(['add', '-u']);
 
-      const { stdout: staged } = await exec('git', ['diff', '--staged', '--name-only'], { cwd: ROOT });
+      const { stdout: staged } = await git(['diff', '--staged', '--name-only']);
       if (staged.trim()) {
-        await exec('git', ['commit', '-m', 'chore: auto-heal tracked files after boot'], { cwd: ROOT, env: AUTONOMIC_GIT_ENV });
+        await git(['commit', '-m', 'chore: auto-heal tracked files after boot'], { env: AUTONOMIC_GIT_ENV });
         console.log('[boot] ✅ Tracked files healed and committed.');
       } else {
         console.log('[boot] ℹ️ Dirty state consists only of untracked files (likely component data). Left uncommitted to protect Git history.');
@@ -1131,16 +1139,23 @@ function setupWebSocketUpgrade() {
         return;
       }
 
-      // Identity only matters once we know a component will receive the upgrade.
-      if (!isInternalCall) {
-        delete req.headers['x-forest-device-id'];
-        delete req.headers['x-forest-token'];
-        delete req.headers['x-forest-user-id'];
-        processIdentity(req, null);
-        if (req.forestDeviceId) req.headers['x-forest-device-id'] = req.forestDeviceId;
-      } else if (req.headers['x-forest-device-id']) {
-        req.forestDeviceId = req.headers['x-forest-device-id'];
+      // CSWSH guard: browsers always send Origin on WebSocket handshakes.
+      // Reject cross-host origins; absent/unparseable Origin = non-browser
+      // client (curl, native) and is allowed through.
+      const origin = req.headers.origin;
+      if (origin) {
+        let originHost = null;
+        try { originHost = new URL(origin).host; } catch { }
+        if (originHost && originHost !== (req.headers.host || '')) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
       }
+
+      // Identity only matters once we know a component will receive the upgrade.
+      if (!isInternalCall) stripInternalHeaders(req);
+      applyIdentity(req, null, isInternalCall);
 
       const component = components.get(segment);
       const componentSocket = net.connect(component.socketPath);
@@ -1210,7 +1225,7 @@ async function boot() {
 
   const lockFiles = ['.git/index.lock', '.git/config.lock', '.git/HEAD.lock'];
   for (const lock of lockFiles) {
-    await unlink(join(ROOT, lock)).catch(() => { });
+    await unlink(join(ROOT, lock)).catch(ignore);
   }
 
   if (!existsSync(join(ROOT, '.git'))) {
@@ -1220,10 +1235,10 @@ async function boot() {
       try {
         // 'git clone <url> .' fails into a non-empty ROOT (index.js already
         // exists) — init + fetch + checkout works in the Docker layout too.
-        await exec('git', ['init', '-b', 'main'], { cwd: ROOT });
-        await exec('git', ['remote', 'add', 'backup', GIT_BACKUP_URL], { cwd: ROOT });
-        await exec('git', ['fetch', 'backup'], { cwd: ROOT });
-        await exec('git', ['checkout', '-f', '-B', 'main', 'backup/main'], { cwd: ROOT });
+        await git(['init', '-b', 'main']);
+        await git(['remote', 'add', 'backup', GIT_BACKUP_URL]);
+        await git(['fetch', 'backup']);
+        await git(['checkout', '-f', '-B', 'main', 'backup/main']);
         console.log('[boot] ✅ Successfully restored from backup.');
       } catch (err) {
         console.error('[boot] ⚠️ Clone failed. Falling back to fresh init.', err.message);
@@ -1239,16 +1254,9 @@ async function boot() {
 
   watchDeviceMap();
 
-  const entries = await readdir(ROOT, { withFileTypes: true });
-  const componentDirs = [];
-  for (const entry of entries) {
-    if (entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules" && entry.name !== "public") {
-      if (existsSync(join(ROOT, entry.name, "index.js"))) componentDirs.push(entry.name);
-    }
-  }
   // Components spawn concurrently — serial boot paid up to
   // COMPONENT_BOOT_TIMEOUT_MS per component before listen.
-  await Promise.all(componentDirs.map(name => swapComponent(name)));
+  await Promise.all((await findComponentDirs()).map(name => swapComponent(name)));
 
   if (GIT_BACKUP_URL) {
     console.log(`[backup] 🔄 Git backup enabled. Syncing every ${BACKUP_INTERVAL_MS / 60000} minutes.`);

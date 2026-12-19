@@ -29,7 +29,7 @@ These facts are not conventions — they are enforced. The [Role Contract] {=gf:
 
 First rule is called **Trigger Rule** {=#trigger .sh:PropertyShape label} and it requires at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value as its [trigger] {+gf:hasTrigger ?sh:path} path - what makes the role activate. If no trigger is provided, we say *Role must have at least one trigger* {sh:message}.
 
-**Path Rule** {=#path .sh:PropertyShape label} requires exactly [1] {sh:minCount sh:maxCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value for the [path] {+gf:hasPath ?sh:path} — where the role lives in the forest, a single unambiguous location. If the path is missing or doubled, we say *Role must have a path* {sh:message}. 
+**Path Rule** {=#path .sh:PropertyShape label} requires exactly [1] {sh:minCount sh:maxCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} value for the [path] {+gf:hasPath ?sh:path} — where the role lives in the forest, a single unambiguous location, written as `file#symbol` so the spec names the implementing function rather than a line number that drifts on every edit. If the path is missing or doubled, we say *Role must have a path* {sh:message}. 
 
 **Input Rule** {=#inputs .sh:PropertyShape label} requires at least [1] {sh:minCount ^^xsd:integer} [string] {+xsd:string ?sh:datatype} values for the [input] {+gf:expectsInput ?sh:path} — what the role reads before it can act. A role that expects nothing is a role that can't be fed. If inputs are absent, we say *Role must describe its inputs* {sh:message}. 
 
@@ -81,7 +81,7 @@ The [kernel] {=gf:kernel} speaks four protocols and decides, for every incoming 
 > Serves files from the `public/` directory as the forest's ground cover. {comment}
 
 [GET /{path}] {gf:hasTrigger}
-[./index.js#L389] {gf:hasPath}
+[./index.js#serveStatic] {gf:hasPath}
 [File path from URL] {gf:expectsInput}
 [File content with MIME type] {gf:generatesOutput}
 [File exists in public/ and path is not a blocked name (.git, .env, .DS_Store)] {gf:requiresPrerequisite}
@@ -89,19 +89,22 @@ The [kernel] {=gf:kernel} speaks four protocols and decides, for every incoming 
 ~~~~~~md {+#plan .prov:Plan ?prov:hadPlan prov:value}
 1. Parse URL path, decode URI, strip leading slashes
 2. Join with PUBLIC_DIR, validate result starts with PUBLIC_DIR
-3. Reject segments in blocked names list
+3. Reject segments in blocked names list (.git, .env*, .DS_Store)
 4. stat() the file; if directory, try index.html inside
-5. Read content, determine MIME type from extension
-6. Return 200 with Content-Type header
-7. At root path with no index: return fallback landing page
-8. Elsewhere: return 404
+5. realpath() the target and PUBLIC_DIR; reject if the resolved path
+   escapes PUBLIC_DIR (symlink containment)
+6. Read content, determine MIME type from extension
+7. Return 200 with Content-Type header — never issues device cookies;
+   static files stay cacheable
+8. At root path with no index: return fallback landing page
+9. Elsewhere: return 404
 ~~~~~~
 
 ### Route to Component Role {=gf:kernel/routeToComponent .prov:Role label}
 > Routes requests to the appropriate component agent based on URL prefix or subdomain. {comment}
 
 [ANY /{component}/* or {component}.domain.com/*] {gf:hasTrigger}
-[./index.js#L612] {gf:hasPath}
+[./index.js#proxyToComponent] {gf:hasPath}
 [Full HTTP request with injected x-forest-device-id and x-forest-user-id headers] {gf:expectsInput}
 [Component's HTTP response streamed back to visitor] {gf:generatesOutput}
 [Component exists with running process on Unix socket] {gf:requiresPrerequisite}
@@ -110,53 +113,65 @@ The [kernel] {=gf:kernel} speaks four protocols and decides, for every incoming 
 1. Extract component name from first path segment or subdomain
 2. Look up component in the components Map
 3. If path matches component exactly without trailing slash, 301 redirect
-4. Strip component prefix from URL
-5. Inject identity headers from kernel state
-6. Create proxy request to component's Unix socket
-7. Stream response back to visitor
-8. On socket error, return 502 Bad Gateway
+4. Strip component prefix from the *normalized* URL pathname (never the
+   raw req.url — routed path and forwarded path must agree)
+5. Inject identity headers from kernel state via identityHeaders()
+   (x-forest-device-id always, x-forest-user-id when mapped)
+6. Create proxy request to component's Unix socket (raw net fallback on
+   engines without socketPath client support); optional upstream timeout
+   via FOREST_PROXY_TIMEOUT_MS
+7. Merge kernel Set-Cookie with component Set-Cookie — never clobber
+8. Stream response back to visitor; destroy proxy request if client
+   disconnects mid-flight
+9. On socket error, return 502 Bad Gateway
 ~~~~~~
 
 ### Handle Git HTTP Backend Role {=gf:kernel/gitBackend .prov:Role label}
 > Acts as a Git smart HTTP server for push-to-deploy and cloning. {comment}
 
 [ANY /git/*] {gf:hasTrigger}
-[./index.js#L527] {gf:hasPath}
+[./index.js#handleGit] {gf:hasPath}
 [Git protocol HTTP request with optional Basic auth] {gf:expectsInput}
 [Git protocol HTTP response with correct CGI headers] {gf:generatesOutput}
 [Valid Basic auth credentials if GIT_SECRET is set] {gf:requiresPrerequisite}
 
 ~~~~~~md {+#plan .prov:Plan ?prov:hadPlan prov:value}
-1. Check rate limiting on client IP
-2. If GIT_SECRET set, validate Basic auth with timing-safe comparison
-3. On failure, record attempt and return 401/403
-4. Build environment: GIT_PROJECT_ROOT, GIT_DIR, PATH_INFO, REMOTE_USER
-5. Spawn git-http-backend process
-6. Pipe request body for POST requests
-7. Buffer stdout until \r\n\r\n separator
-8. Parse CGI headers, extract Status code
-9. Write headers to visitor, stream remaining output
+1. Match only path === '/git' or '/git/*' — never '/github.png' etc.
+2. Check shared per-IP rate limiter (same bucket as invalid
+   x-forest-token guesses); 429 when exhausted
+3. If GIT_SECRET set, validate Basic auth with timing-safe comparison;
+   credential-less probes get 401 but are NOT counted as failures
+4. On failure, record attempt and return 401/403
+5. Build environment: GIT_PROJECT_ROOT, GIT_DIR, PATH_INFO, REMOTE_USER
+6. Spawn git-http-backend process; spawn error → 502, never kernel crash
+7. Pipe request body for POST requests (chunked pushes included);
+   client close kills the child
+8. Buffer stdout until \r\n\r\n separator
+9. Parse CGI headers, extract Status code
+10. Write headers to visitor, stream remaining output
 ~~~~~~
 
 ### Handle WebSocket Upgrade Role {=gf:kernel/wsUpgrade .prov:Role label}
 > Upgrades connections to WebSocket and proxies bidirectional data to component sockets. {comment}
 
 [UPGRADE /{component}/*] {gf:hasTrigger}
-[./index.js#L684] {gf:hasPath}
+[./index.js#setupWebSocketUpgrade] {gf:hasPath}
 [HTTP upgrade request with WebSocket headers] {gf:expectsInput}
 [Bidirectional WebSocket data stream] {gf:generatesOutput}
 [Component exists and accepts connections] {gf:requiresPrerequisite}
 
 ~~~~~~md {+#plan .prov:Plan ?prov:hadPlan prov:value}
-1. Process identity for non-internal requests
-2. Extract component from first path segment
-3. If not found, write 404 and destroy socket
+1. Resolve component from first path segment; 404 + destroy if absent
+2. Reject cross-host Origin headers (CSWSH guard); absent Origin allowed
+3. Process identity for non-internal requests (device cookie verified,
+   x-forest-* headers stripped of client spoofs)
 4. Connect to component's Unix socket
-5. On connect: reconstruct HTTP upgrade request with stripped path
-6. Add x-forest-device-id header if present
-7. Write reconstructed request and any buffered head data
-8. Pipe visitor socket ↔ component socket bidirectionally
-9. Handle errors on either side by cleaning up the other
+5. On connect: reconstruct HTTP upgrade request with stripped path,
+   re-emitting identity headers exactly once via identityHeaders()
+   (device id + user id — same enrichment as HTTP proxy)
+6. Write reconstructed request and any buffered head data
+7. Pipe visitor socket ↔ component socket bidirectionally
+8. Handle errors on either side by cleaning up the other
 ~~~~~~
 
 ---
@@ -169,34 +184,39 @@ Every conversation needs a subject. The ring of knowing turns here: [identity pr
 > Issues and validates device identity cookies using HMAC-SHA256 signatures. {comment}
 
 [Every non-internal HTTP request] {gf:hasTrigger}
-[./index.js#L310] {gf:hasPath}
+[./index.js#processIdentity] {gf:hasPath}
 [Incoming cookie header or absence thereof] {gf:expectsInput}
 [Set-Cookie header with signed token if needed, x-forest-device-id on request] {gf:generatesOutput}
 [None — runs on every request] {gf:requiresPrerequisite}
 
 ~~~~~~md {+#plan .prov:Plan ?prov:hadPlan prov:value}
-1. Extract forest_session cookie
+1. Extract forest_session cookie via anchored regex (cookie name is
+   regex-escaped; only matches at start or after ';')
 2. If present, split into deviceId.issuedAt.signature
 3. Recompute HMAC-SHA256 with AUTH_SECRET
 4. Compare with timingSafeEqual — reject on mismatch
-5. If valid, check if issuedAt is older than RENEWAL_WINDOW_DAYS
+5. If valid, check if issuedAt is older than MAX_AGE_DAYS
 6. If no valid device, generate new 16-byte random deviceId
-7. If renewal needed, build new token and set Set-Cookie header
-   with HttpOnly, SameSite=Lax, conditional Secure, Max-Age
+7. If renewal needed (last RENEWAL_WINDOW_DAYS of lifetime), build new
+   token and set Set-Cookie with HttpOnly, SameSite=Lax, conditional
+   Secure, Max-Age
 8. Attach forestDeviceId to request object
+9. Lazy: only invoked when a request is actually proxied to a component —
+   static files, /git and /_forest/* never pay for identity
 ~~~~~~
 
 ### Watch Device Map Role {=gf:kernel/watchDeviceMap .prov:Role label}
 > Monitors users.json at the forest root and reloads the device→user mapping into the [device-user mapping] {+gf:kernel/deviceMap .prov:Entity label} entity. {comment}
 
 [Boot-time setup + fs.watch on ROOT directory] {gf:hasTrigger}
-[./index.js#L361] {gf:hasPath}
+[./index.js#watchDeviceMap] {gf:hasPath}
 [users.json file contents] {gf:expectsInput}
 [Updated in-memory deviceUserMap] {gf:generatesOutput}
 [None] {gf:requiresPrerequisite}
 
 ~~~~~~md {+#plan .prov:Plan ?prov:hadPlan prov:value}
-1. At boot: load users.json, parse JSON, populate deviceUserMap
+1. At boot: load users.json, parse JSON, populate deviceUserMap;
+   missing file clears the map
 2. Set up fs.watch on ROOT (works even if file doesn't exist yet)
 3. On event with filename 'users.json': wait 100ms for write flush
 4. Reload: read file, parse JSON, clear and repopulate map
@@ -206,33 +226,34 @@ Every conversation needs a subject. The ring of knowing turns here: [identity pr
 ### Breathe Git Changes Role {=gf:kernel/breatheGit .prov:Role label}
 > Autonomically commits filesystem changes to Git history on a 5-second cycle. {comment}
 
-[Internal interval every BREATH_MS (default 5000ms), only when GIT_SECRET is set] {gf:hasTrigger}
-[./index.js#L81] {gf:hasPath}
+[Internal interval every BREATH_MS (default 20000ms), only when GIT_SECRET is set] {gf:hasTrigger}
+[./index.js#startBreathing] {gf:hasPath}
 [Current git working directory state] {gf:expectsInput}
 [Git commit with semantic message describing changes, tagged GIT_FOREST_AUTONOMIC=1] {gf:generatesOutput}
 [GIT_SECRET configured (AUTONOMOUS_GIT) and dirty git status detected] {gf:requiresPrerequisite}
 
 ~~~~~~md {+#plan .prov:Plan ?prov:hadPlan prov:value}
-1. Run git status --porcelain
-2. If dirty: set sleepState to 'awake', reset activity timer, increment breathCount
-3. Run git add -A
-4. Run git diff --staged --name-only
-5. If no staged files, return
-6. Analyze file paths to derive semantic commit message:
+1. Re-entrancy guard: skip tick if previous breath still running
+2. Run git status --porcelain
+3. If dirty: set sleepState to 'awake', reset activity timer, increment breathCount
+4. Run git add -A
+5. Run git diff --staged --name-only
+6. If no staged files, return
+7. Analyze file paths to derive semantic commit message:
    - Code changes (index.js) → "deploy {components}"
    - Knowledge changes (*.md) → "{components} knowledge"
    - User changes (users/) → "user {name}" or "{count} users"
    - Combine segments with " · "
-7. Run git commit -m with derived message, env GIT_FOREST_AUTONOMIC=1 so
+8. Run git commit -m with derived message, env GIT_FOREST_AUTONOMIC=1 so
    the post-commit hook knows this is memory, not a deploy
-8. Increment commitCount, log the breath
+9. Increment commitCount, log the breath
 ~~~~~~
 
 ### Introspect Role {=gf:kernel/introspect .prov:Role label}
 > Enters sleep states during quiet periods, consolidating changes and running maintenance. {comment}
 
-[Internal trigger after SLEEP_AFTER_MS (5min) or DEEP_SLEEP_AFTER_MS (1hr)] {gf:hasTrigger}
-[./index.js#L254] {gf:hasPath}
+[Internal trigger after SLEEP_AFTER_MS (2min) or DEEP_SLEEP_AFTER_MS (10min)] {gf:hasTrigger}
+[./index.js#introspect] {gf:hasPath}
 [Quiet duration since last activity] {gf:expectsInput}
 [Consolidated git state, optional deep maintenance] {gf:generatesOutput}
 [Sufficient quiet period elapsed] {gf:requiresPrerequisite}
@@ -257,7 +278,7 @@ Every conversation needs a subject. The ring of knowing turns here: [identity pr
 > Spawns a new component process, waits for readiness, then hot-swaps the router. {comment}
 
 [Internal trigger from reload or initial boot] {gf:hasTrigger}
-[./index.js#L437] {gf:hasPath}
+[./index.js#swapComponent] {gf:hasPath}
 [Component directory path with valid index.js] {gf:expectsInput}
 [Running component process on Unix socket, router updated] {gf:generatesOutput}
 [Component directory exists with index.js] {gf:requiresPrerequisite}
@@ -266,41 +287,50 @@ Every conversation needs a subject. The ring of knowing turns here: [identity pr
 1. Unlink any stale socket at target path
 2. Generate unique socket path: /tmp/forest-{name}-{timestamp}.sock
 3. Spawn node process with SOCKET_PATH, COMPONENT_NAME, COMPONENT_DIR,
-   FOREST_CORE_PORT as environment
-4. Attach exit handler: on non-zero exit, restart after 3s
-5. Poll socket with exponential backoff (50ms → 1s cap, 15s timeout)
+   FOREST_CORE_PORT as environment (full process.env — components are
+   trusted authored code)
+4. Attach exit handler: on non-zero exit, restart after
+   COMPONENT_RESTART_DELAY_MS (3s)
+5. Poll socket with exponential backoff (50ms → 1s cap,
+   COMPONENT_BOOT_TIMEOUT_MS 15s timeout)
 6. On each attempt: check file exists, try net.connect, resolve on 'connect'
-7. If not ready: kill process, log failure, return
+7. If not ready: kill process (SIGKILL), log failure, return — old
+   component keeps serving, swap is atomic
 8. Add to components Map with socketPath, proc, startTime
-9. SIGTERM old process if exists
-10. Schedule old socket unlink after COMPONENT_CLEANUP_DELAY_MS
+9. SIGTERM old process if exists; unlink old socket after
+   COMPONENT_CLEANUP_DELAY_MS (5s); optional SIGKILL after
+   COMPONENT_SIGKILL_MS
 ~~~~~~
 
 ### Reload Components Role {=gf:kernel/reload .prov:Role label}
 > Triggers a hot-reload of component agents, either targeted or full scan. {comment}
 
 [POST /_forest/reload] {gf:hasTrigger}
-[./index.js#L596] {gf:hasPath}
+[./index.js#performReload] {gf:hasPath}
 [x-forest-token header, optional x-forest-changed-dirs header] {gf:expectsInput}
 [200 text response, async reload in background] {gf:generatesOutput}
 [Valid token in x-forest-token header] {gf:requiresPrerequisite}
 
 ~~~~~~md {+#plan .prov:Plan ?prov:hadPlan prov:value}
-1. Validate token via timing-safe comparison
-2. If invalid, return 403
+1. Validate token via isValidInternalToken (hash-normalized
+   timing-safe compare against RELOAD_TOKEN or GIT_SECRET)
+2. If invalid, return 403 — invalid tokens also count toward the
+   per-IP rate limiter shared with /git auth
 3. Parse x-forest-changed-dirs header for targeted list
 4. Return 200 immediately
-5. In background: scan ROOT directory for component folders
-6. For each new/changed component, call swapComponent
-7. For each removed component, call killComponent
-8. Log completion with active component list
+5. In background: if a reload is already running, merge this request
+   into a queued reload ('all' wins over targeted) instead of dropping it
+6. Scan ROOT directory for component folders
+7. For each new/changed component, call swapComponent
+8. For each removed component, call killComponent
+9. Drain the queue if one was merged, then log completion
 ~~~~~~
 
 ### Ensure Git Hook Role {=gf:kernel/ensureGitHook .prov:Role label}
 > Writes the post-receive and post-commit hooks that turn Git activity into deploys. {comment}
 
 [Boot sequence, after git init/clone] {gf:hasTrigger}
-[./index.js#L787] {gf:hasPath}
+[./index.js#ensureGitHook] {gf:hasPath}
 [Current RELOAD_TOKEN and PORT values] {gf:expectsInput}
 [.git/hooks/post-receive and .git/hooks/post-commit scripts with embedded token and port] {gf:generatesOutput}
 [Git repository exists with .git/hooks directory] {gf:requiresPrerequisite}
@@ -311,22 +341,28 @@ Every conversation needs a subject. The ring of knowing turns here: [identity pr
 3. post-receive: read oldrev/newrev/refname from stdin
    - Skips branch deletions and non-main/master pushes
    - On first push: trigger full reload via curl
-   - If index.js changed: kill PID 1 (triggers container restart)
-   - Otherwise: extract changed directories, trigger targeted reload
+   - If index.js changed: write it to a .mjs temp file and node --check it;
+     only on success kill PID 1 (container restart) — a broken core never
+     bricks the deploy channel
+   - Otherwise: extract top-level dirs, keep only those containing
+     index.js at newrev (root files are not components), trigger targeted
+     reload
 4. post-commit: local commits are local deploys
    - Exit immediately when GIT_FOREST_AUTONOMIC=1 (kernel's own commits)
-   - Diff HEAD@{1}..HEAD, keep only paths inside directories, map to
-     top-level component dirs, ping targeted reload
+   - Diff HEAD@{1}..HEAD, keep only paths inside directories whose
+     top-level dir contains index.js at HEAD, ping targeted reload
    - Root-file-only commits are silent; index.js-only commits print a
      restart notice instead of reloading
 5. Write both scripts with mode 0o755
+6. Set receive.denyNonFastForwards and receive.denyDeletes — the origin
+   is append-only: force-push and branch deletion are rejected
 ~~~~~~
 
 ### Heal Git State Role {=gf:kernel/healGitState .prov:Role label}
 > On boot, auto-commits tracked file modifications to restore push-to-deploy. {comment}
 
 [Boot sequence, before component spawn, only when GIT_SECRET is set] {gf:hasTrigger}
-[./index.js#L847] {gf:hasPath}
+[./index.js#healGitState] {gf:hasPath}
 [Git working directory state] {gf:expectsInput}
 [Commit of tracked file changes if dirty, tagged GIT_FOREST_AUTONOMIC=1] {gf:generatesOutput}
 [Git repository exists and AUTONOMOUS_GIT enabled] {gf:requiresPrerequisite}
@@ -350,7 +386,7 @@ Every conversation needs a subject. The ring of knowing turns here: [identity pr
 > Returns a simple health check response for monitoring systems. {comment}
 
 [GET /_forest/health] {gf:hasTrigger}
-[./index.js#L568] {gf:hasPath}
+[./index.js#handleInternalEndpoints] {gf:hasPath}
 [None] {gf:expectsInput}
 [200 OK text response] {gf:generatesOutput}
 [None] {gf:requiresPrerequisite}
@@ -363,25 +399,26 @@ Every conversation needs a subject. The ring of knowing turns here: [identity pr
 > Returns detailed forest status as JSON for monitoring and debugging. {comment}
 
 [GET /_forest/status] {gf:hasTrigger}
-[./index.js#L576] {gf:hasPath}
-[None] {gf:expectsInput}
+[./index.js#handleInternalEndpoints] {gf:hasPath}
+[x-forest-token header] {gf:expectsInput}
 [JSON with uptime, component info, breath state, auth status] {gf:generatesOutput}
-[None] {gf:requiresPrerequisite}
+[Valid token in x-forest-token header (RELOAD_TOKEN or GIT_SECRET)] {gf:requiresPrerequisite}
 
 ~~~~~~md {+#plan .prov:Plan ?prov:hadPlan prov:value}
-1. Calculate uptime from startTime
-2. Build component info map: socket path, PID, uptime per component
-3. Build status object with: uptime, port, component count, git auth,
+1. Reject with 403 unless isInternalCall (valid x-forest-token)
+2. Calculate uptime from startTime
+3. Build component info map: socket path, PID, uptime per component
+4. Build status object with: uptime, port, component count, git auth,
    proxy trust, git backend path, reload state, breath state/count,
    commit count, device-user mapping count
-4. Return 200 with JSON body
+5. Return 200 with JSON body
 ~~~~~~
 
 ### Sync to Backup Role {=gf:kernel/syncBackup .prov:Role label}
 > Pushes new commits to a configured remote backup repository. {comment}
 
 [Initial delay after boot, then every BACKUP_INTERVAL_MS (default 5min)] {gf:hasTrigger}
-[./index.js#L653] {gf:hasPath}
+[./index.js#syncToBackup] {gf:hasPath}
 [Local git state vs backup remote state] {gf:expectsInput}
 [Pushed commits to backup remote] {gf:generatesOutput}
 [GIT_BACKUP_URL is set] {gf:requiresPrerequisite}
@@ -399,18 +436,21 @@ Every conversation needs a subject. The ring of knowing turns here: [identity pr
 > Handles SIGTERM/SIGINT by closing the HTTP server and terminating all component processes. {comment}
 
 [Process signal: SIGTERM or SIGINT] {gf:hasTrigger}
-[./index.js#L762] {gf:hasPath}
+[./index.js#gracefulShutdown] {gf:hasPath}
 [Signal type] {gf:expectsInput}
 [Clean process exit after connections drain] {gf:generatesOutput}
 [None — always runs on signal] {gf:requiresPrerequisite}
 
 ~~~~~~md {+#plan .prov:Plan ?prov:hadPlan prov:value}
 1. Log signal received
-2. For each component: send SIGTERM, unlink socket path
-3. Call server.close() to stop accepting connections
+2. Call server.close() to stop accepting new connections and begin drain
+3. After a short grace (min 1s, capped by SHUTDOWN_TIMEOUT_MS), send
+   SIGTERM to each component and unlink socket paths — components drain
+   their own in-flight requests
 4. Wait for active connections to finish
-5. On completion, exit with code 0
-6. Set fallback: if not drained in SHUTDOWN_TIMEOUT_MS, force exit(1)
+5. On completion, SIGTERM any remaining components and exit with code 0
+6. Set fallback: if not drained in SHUTDOWN_TIMEOUT_MS, SIGTERM
+   components and force exit(1)
 ~~~~~~
 
 ---
@@ -433,21 +473,33 @@ Each is a [Config Variable] {=gf:ConfigVar .Class label} carrying a **purpose** 
 **GIT_SECRET** {=gf:config/GIT_SECRET .gf:ConfigVar label} — `Git identity: enables /git push-to-deploy AND autonomic breathing — unset = dormant anonymous workspace` {gf:purpose}, default `none` {gf:defaultValue}.
 **AUTH_SECRET** {=gf:config/AUTH_SECRET .gf:ConfigVar label} — `HMAC key for device identity cookie` {gf:purpose}, default `random` {gf:defaultValue}.
 **AUTH_COOKIE_NAME** {=gf:config/AUTH_COOKIE_NAME .gf:ConfigVar label} — `session cookie name` {gf:purpose}, default `forest_session` {gf:defaultValue}.
-**TRUST_PROXY** {=gf:config/TRUST_PROXY .gf:ConfigVar label} — `trust X-Forwarded-For header` {gf:purpose}, default `0` {gf:defaultValue ^^xsd:integer}.
+**AUTH_MAX_AGE_DAYS** {=gf:config/AUTH_MAX_AGE_DAYS .gf:ConfigVar label} — `device cookie lifetime in days` {gf:purpose}, default `90` {gf:defaultValue ^^xsd:integer}.
+**AUTH_RENEWAL_WINDOW_DAYS** {=gf:config/AUTH_RENEWAL_WINDOW_DAYS .gf:ConfigVar label} — `renew cookie when this close to expiry` {gf:purpose}, default `30` {gf:defaultValue ^^xsd:integer}.
+**TRUST_PROXY** {=gf:config/TRUST_PROXY .gf:ConfigVar label} — `trust X-Forwarded-For header (rightmost hop)` {gf:purpose}, default `0` {gf:defaultValue ^^xsd:integer}.
+**FRAME_ANCESTORS** {=gf:config/FRAME_ANCESTORS .gf:ConfigVar label} — `space-separated origins allowed in CSP frame-ancestors` {gf:purpose}, default `'self' http://localhost:* https://localhost:*` {gf:defaultValue}.
 **RELOAD_TOKEN** {=gf:config/RELOAD_TOKEN .gf:ConfigVar label} — `token for internal reload API calls` {gf:purpose}, default `random` {gf:defaultValue}.
+**GIT_HTTP_BACKEND** {=gf:config/GIT_HTTP_BACKEND .gf:ConfigVar label} — `path to git-http-backend binary (auto-detected)` {gf:purpose}, default `auto` {gf:defaultValue}.
 
 ### Rhythm & Lifecycle
 
-**FOREST_BREATH_MS** {=gf:config/FOREST_BREATH_MS .gf:ConfigVar label} — `Git breathing interval in milliseconds` {gf:purpose}, default `5000` {gf:defaultValue ^^xsd:integer}.
-**FOREST_SLEEP_AFTER_MS** {=gf:config/FOREST_SLEEP_AFTER_MS .gf:ConfigVar label} — `quiet period before sleep consolidation` {gf:purpose}, default `300000` {gf:defaultValue ^^xsd:integer}.
-**FOREST_DEEP_SLEEP_AFTER_MS** {=gf:config/FOREST_DEEP_SLEEP_AFTER_MS .gf:ConfigVar label} — `quiet period before deep sleep` {gf:purpose}, default `3600000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_BREATH_MS** {=gf:config/FOREST_BREATH_MS .gf:ConfigVar label} — `Git breathing interval in milliseconds` {gf:purpose}, default `20000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_SLEEP_AFTER_MS** {=gf:config/FOREST_SLEEP_AFTER_MS .gf:ConfigVar label} — `quiet period before sleep consolidation` {gf:purpose}, default `120000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_DEEP_SLEEP_AFTER_MS** {=gf:config/FOREST_DEEP_SLEEP_AFTER_MS .gf:ConfigVar label} — `quiet period before deep sleep` {gf:purpose}, default `600000` {gf:defaultValue ^^xsd:integer}.
 **FOREST_COMPONENT_BOOT_TIMEOUT_MS** {=gf:config/FOREST_COMPONENT_BOOT_TIMEOUT_MS .gf:ConfigVar label} — `max wait for a component socket before giving up` {gf:purpose}, default `15000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_COMPONENT_RESTART_DELAY_MS** {=gf:config/FOREST_COMPONENT_RESTART_DELAY_MS .gf:ConfigVar label} — `delay before restarting a crashed component` {gf:purpose}, default `3000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_COMPONENT_CLEANUP_DELAY_MS** {=gf:config/FOREST_COMPONENT_CLEANUP_DELAY_MS .gf:ConfigVar label} — `grace period before unlinking a swapped-out socket` {gf:purpose}, default `5000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_COMPONENT_SIGKILL_MS** {=gf:config/FOREST_COMPONENT_SIGKILL_MS .gf:ConfigVar label} — `SIGKILL old component after this grace (0 = never)` {gf:purpose}, default `0` {gf:defaultValue ^^xsd:integer}.
 **FOREST_SHUTDOWN_TIMEOUT_MS** {=gf:config/FOREST_SHUTDOWN_TIMEOUT_MS .gf:ConfigVar label} — `graceful shutdown drain timeout` {gf:purpose}, default `5000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_PROXY_TIMEOUT_MS** {=gf:config/FOREST_PROXY_TIMEOUT_MS .gf:ConfigVar label} — `upstream component timeout, 0 = off (long-lived SSE/tunnels need off)` {gf:purpose}, default `0` {gf:defaultValue ^^xsd:integer}.
+**FOREST_NODE_BIN** {=gf:config/FOREST_NODE_BIN .gf:ConfigVar label} — `runtime binary used to spawn components` {gf:purpose}, default `process.execPath` {gf:defaultValue}.
+**FOREST_BACKUP_INITIAL_DELAY_MS** {=gf:config/FOREST_BACKUP_INITIAL_DELAY_MS .gf:ConfigVar label} — `delay before first backup sync` {gf:purpose}, default `10000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_BACKUP_INTERVAL_MS** {=gf:config/FOREST_BACKUP_INTERVAL_MS .gf:ConfigVar label} — `backup sync interval in milliseconds` {gf:purpose}, default `300000` {gf:defaultValue ^^xsd:integer}.
 
 ### Limits
 
-**FOREST_RATE_LIMIT_MAX** {=gf:config/FOREST_RATE_LIMIT_MAX .gf:ConfigVar label} — `max failed auth attempts per IP per window` {gf:purpose}, default `5` {gf:defaultValue ^^xsd:integer}.
+**FOREST_RATE_LIMIT_MAX** {=gf:config/FOREST_RATE_LIMIT_MAX .gf:ConfigVar label} — `max failed auth/token attempts per IP per window` {gf:purpose}, default `5` {gf:defaultValue ^^xsd:integer}.
 **FOREST_RATE_LIMIT_WINDOW_MS** {=gf:config/FOREST_RATE_LIMIT_WINDOW_MS .gf:ConfigVar label} — `rate limit window in milliseconds` {gf:purpose}, default `60000` {gf:defaultValue ^^xsd:integer}.
+**FOREST_RATE_LIMIT_CLEANUP_MS** {=gf:config/FOREST_RATE_LIMIT_CLEANUP_MS .gf:ConfigVar label} — `stale rate-limit bucket sweep interval` {gf:purpose}, default `60000` {gf:defaultValue ^^xsd:integer}.
 **FOREST_PROXY_MAX_SOCKETS** {=gf:config/FOREST_PROXY_MAX_SOCKETS .gf:ConfigVar label} — `max concurrent proxy connections to components` {gf:purpose}, default `128` {gf:defaultValue ^^xsd:integer}.
 
 ### Config Catalog Shape {=gf:ConfigCatalogShape .sh:NodeShape label}
